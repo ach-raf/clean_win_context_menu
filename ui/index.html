@@ -3,47 +3,70 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Context Menu Manager</title>
+  <title>Context Menus</title>
   <link rel="stylesheet" href="styles.css" />
 </head>
 <body>
-  <header class="topbar">
-    <div class="brand">
-      <div class="logo" aria-hidden="true"><span></span><span></span><span class="short"></span></div>
-      <div>
-        <h1>Context Menu Manager</h1>
-        <p id="subtitle">Reading your registry…</p>
+  <div class="app">
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="logo" aria-hidden="true"><span></span><span></span><span class="short"></span></div>
+        <div class="brand-text">
+          <div class="app-name">Context Menus</div>
+          <div class="app-sub" id="globalSub">Reading…</div>
+        </div>
+      </div>
+      <nav id="nav" class="nav" aria-label="File types"></nav>
+      <div class="side-foot">
+        <button id="restartBtn" class="sidebtn accent" title="Relaunch Explorer so changes appear everywhere">Restart Explorer</button>
+        <button id="backupsBtn" class="sidebtn" title="Open the folder with automatic backups of every change">Open backups</button>
+        <button id="helpBtn" class="sidebtn" title="What am I looking at?">Help</button>
+      </div>
+    </aside>
+
+    <section class="content">
+      <header class="content-head">
+        <div class="title-block">
+          <h1 id="catTitle">Everything</h1>
+          <p id="catSub" class="muted">Reading your registry…</p>
+        </div>
+        <div class="head-tools">
+          <input id="search" type="search" placeholder="Search" autocomplete="off" spellcheck="false" aria-label="Search menu entries" />
+          <button id="refreshBtn" class="iconbtn" title="Re-read from the registry" aria-label="Refresh">⟳</button>
+        </div>
+      </header>
+
+      <div class="seg-row">
+        <div class="seg" id="statusSeg" role="tablist" aria-label="Show"></div>
+        <p class="oneliner">Flip a switch off to remove an item from the menu — reversible, backed up automatically.</p>
+      </div>
+
+      <div id="banner" class="notebar hidden"></div>
+      <div id="errorBanner" class="notebar error hidden"></div>
+
+      <main id="list"></main>
+    </section>
+  </div>
+
+  <div id="helpOverlay" class="overlay hidden">
+    <div class="modal" role="dialog" aria-labelledby="helpTitle">
+      <div class="modal-head">
+        <h2 id="helpTitle">How this works</h2>
+        <button id="helpClose" class="iconbtn" aria-label="Close help">✕</button>
+      </div>
+      <div class="modal-body">
+        <p>Everything listed in this app appears when you right-click files, folders or drives. Two kinds of things live there:</p>
+        <ul>
+          <li><b>App extensions</b> — small programs (DLLs) that load into every menu. These are the usual cause of slow or frozen right-click menus.</li>
+          <li><b>Menu commands</b> — plain shortcuts that run a program, like “Open in Terminal”.</li>
+        </ul>
+        <p><b>To remove something, flip its switch off.</b> It disappears from every right-click menu on this PC until you switch it back on. Nothing is deleted or uninstalled, and a full backup is saved automatically before every change.</p>
+        <p>Changes appear in new menus — after hiding something, click <b>Restart Explorer</b> (also in the sidebar) to apply it everywhere at once. The taskbar blinks; that is normal.</p>
+        <p>Items marked <b>needs administrator</b> were changed system-wide with admin rights. This app shows them but can’t change them.</p>
+        <p class="muted small">Backups: %LOCALAPPDATA%\com.contextmenumanager.app\backups<br>Log: %LOCALAPPDATA%\com.contextmenumanager.app\logs</p>
       </div>
     </div>
-    <div class="top-actions">
-      <button id="refreshBtn" class="btn ghost" title="Re-read the registry">Refresh</button>
-      <button id="backupsBtn" class="btn ghost" title="Open the folder where every change is backed up">Backups</button>
-      <button id="restartBtn" class="btn accent" title="Close and relaunch Explorer so changes take effect everywhere">Restart Explorer</button>
-    </div>
-  </header>
-
-  <div id="errorBanner" class="banner hidden"></div>
-
-  <div class="hint">
-    <strong>How this works:</strong>
-    everything below appears in your right-click menus.
-    <b>Hide</b> removes it system-wide — reversibly, with a full backup saved first.
-    <b>Restore</b> brings it back. No admin rights needed, nothing is uninstalled.
   </div>
-
-  <div class="toolbar">
-    <input id="search" type="search" placeholder="Search name, DLL, command, CLSID…" autocomplete="off" spellcheck="false" />
-    <div class="chip-row" id="scopeChips" title="Filter by which file type the entry targets"></div>
-    <div class="chip-row" id="kindChips"></div>
-    <div class="chip-row" id="statusChips"></div>
-  </div>
-
-  <main id="list" aria-live="polite"></main>
-
-  <footer class="statusbar">
-    <span id="statusLine">Ready</span>
-    <span id="countLine" class="muted"></span>
-  </footer>
 
   <div id="loading" class="loading"><div class="spinner"></div>Reading your registry…</div>
 

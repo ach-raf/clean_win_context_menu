@@ -26,6 +26,9 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 use winreg::enums::*;
 use winreg::{RegKey, RegValue, HKEY};
+use windows_sys::Win32::Foundation::FreeLibrary;
+use windows_sys::Win32::System::LibraryLoader::{LoadLibraryExW, LOAD_LIBRARY_AS_DATAFILE};
+use windows_sys::Win32::UI::WindowsAndMessaging::LoadStringW;
 
 // ---------------------------------------------------------------------------
 // Registry constants
@@ -71,7 +74,12 @@ pub struct Entry {
     pub id: String,
     /// "handler" (shell-extension DLL) | "verb" (classic menu item)
     pub kind: String,
+    /// Human-readable display name (indirect strings like `@shell32.dll,-8506`
+    /// are resolved to their real text, e.g. "Open in Terminal").
     pub name: String,
+    /// Friendly one-line origin, e.g. "C:\Program Files\WizTree" or
+    /// "Windows · shell32.dll". Shown as the secondary line in the UI.
+    pub app: Option<String>,
     /// Human scope labels this entry appears under.
     pub scopes: Vec<String>,
     pub clsid: Option<String>,
@@ -119,6 +127,136 @@ fn value_string(key: &RegKey, name: &str) -> Option<String> {
 /// Does a value exist under `key` (any type)?
 fn has_value(key: &RegKey, name: &str) -> bool {
     key.get_raw_value(name).is_ok()
+}
+
+// ---------------------------------------------------------------------------
+// Human-readable naming
+// ---------------------------------------------------------------------------
+
+/// Read one string-table entry (`-N` in an indirect name) from a DLL/EXE,
+/// mapped as a data file so no code from it ever runs.
+fn load_string_from(path: &str, id: u32) -> Option<String> {
+    let wide: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
+    let module =
+        unsafe { LoadLibraryExW(wide.as_ptr(), std::ptr::null_mut(), LOAD_LIBRARY_AS_DATAFILE) };
+    if module.is_null() {
+        return None;
+    }
+    let mut buf = [0u16; 1024];
+    let n = unsafe { LoadStringW(module, id, buf.as_mut_ptr(), buf.len() as i32) };
+    let result = if n > 0 {
+        Some(String::from_utf16_lossy(&buf[..n as usize]))
+    } else {
+        None
+    };
+    unsafe { FreeLibrary(module) };
+    result
+}
+
+/// Expand %VAR% references with a small allowlist (no Windows API needed).
+fn expand_env_vars(s: &str) -> String {
+    let mut out = s.to_string();
+    for var in [
+        "SystemRoot",
+        "SystemDrive",
+        "ProgramFiles",
+        "ProgramFiles(x86)",
+        "ProgramData",
+        "USERPROFILE",
+        "APPDATA",
+        "LOCALAPPDATA",
+        "PUBLIC",
+    ] {
+        if let Ok(value) = std::env::var(var) {
+            out = out.replace(&format!("%{var}%"), &value);
+        }
+    }
+    out
+}
+
+/// Remove the keyboard-accelerator marker ("&WizTree" -> "WizTree").
+fn strip_accelerator(s: &str) -> String {
+    s.replace('&', "")
+}
+
+/// Resolve a Windows indirect string like `@C:\Windows\System32\shell32.dll,-8506`
+/// (or `@shell32.dll,-8506`) into its real text by reading the DLL's string
+/// table (`-8506` is the string-table ID).
+fn resolve_indirect_string(raw: &str) -> Option<String> {
+    let rest = raw.trim().strip_prefix('@')?;
+    let (path_part, index_part) = rest.rsplit_once(',')?;
+    let id: u32 = index_part.trim().trim_start_matches('-').parse().ok()?;
+    let mut path = path_part.trim().to_string();
+    if !path.contains('\\') {
+        // Bare DLL name — Windows keeps these in System32.
+        let sysroot = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+        path = format!("{sysroot}\\System32\\{path}");
+    }
+    let path = expand_env_vars(&path);
+    let resolved = load_string_from(&path, id)?.trim().to_string();
+    if resolved.is_empty() {
+        None
+    } else {
+        Some(resolved)
+    }
+}
+
+/// Best display name for a raw MUIVerb/default value:
+/// indirect strings are resolved, accelerators stripped, and an unresolvable
+/// `@dll,-n` reference maps to the fallback (usually the verb key name).
+fn friendly_display_name(raw: Option<&String>, fallback: &str) -> String {
+    if let Some(r) = raw {
+        if let Some(resolved) = resolve_indirect_string(r) {
+            return strip_accelerator(&resolved);
+        }
+        if !r.trim().starts_with('@') {
+            return strip_accelerator(r);
+        }
+    }
+    fallback.to_string()
+}
+
+/// Pull the program path out of a command line (quoted or bare first token).
+fn program_from_command(command: &str) -> Option<String> {
+    let c = command.trim();
+    if c.is_empty() {
+        return None;
+    }
+    if let Some(rest) = c.strip_prefix('"') {
+        return rest.split('"').next().map(|s| s.to_string());
+    }
+    c.split_whitespace().next().map(|s| s.to_string())
+}
+
+/// Friendly origin line for the UI: the containing folder, or "Windows · file"
+/// for system components. `None` when there is nothing readable.
+fn friendly_location(path: Option<&str>) -> Option<String> {
+    let raw = path?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let full = expand_env_vars(raw);
+    let p = Path::new(&full);
+    let dir = p
+        .parent()
+        .map(|d| d.to_string_lossy().trim_end_matches('\\').to_string())
+        .unwrap_or_default();
+    let file = p
+        .file_name()
+        .map(|f| f.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let sysroot = std::env::var("SystemRoot").unwrap_or_default().to_ascii_lowercase();
+    let dir_lower = dir.to_ascii_lowercase();
+    if !sysroot.is_empty()
+        && (dir_lower == sysroot || dir_lower == format!("{sysroot}\\system32"))
+    {
+        return Some(format!("Windows · {file}"));
+    }
+    if dir.is_empty() {
+        if file.is_empty() { None } else { Some(file) }
+    } else {
+        Some(dir)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -443,6 +581,7 @@ pub fn scan() -> Result<ScanResult, String> {
     let mut warnings: Vec<String> = Vec::new();
     let mut entries: Vec<Entry> = Vec::new();
     let mut handlers: BTreeMap<String, HandlerAcc> = BTreeMap::new();
+    let mut unresolved_names = 0usize;
 
     for scope in SCOPES {
         // --- shell-extension DLL handlers -------------------------------
@@ -470,7 +609,8 @@ pub fn scan() -> Result<ScanResult, String> {
                     entries.push(Entry {
                         id: format!("x|{}|{}", scope.key, label),
                         kind: "handler".into(),
-                        name: label.clone(),
+                        name: strip_accelerator(&label),
+                        app: None,
                         scopes: vec![scope.label.to_string()],
                         clsid: None,
                         dll: None,
@@ -518,10 +658,23 @@ pub fn scan() -> Result<ScanResult, String> {
                         continue;
                     }
                 };
-                let name = value_string(&vk, "MUIVerb")
-                    .or_else(|| default_value(&vk))
-                    .unwrap_or_else(|| verb.clone());
+                let raw_name = value_string(&vk, "MUIVerb").or_else(|| default_value(&vk));
+                let looks_indirect = raw_name
+                    .as_deref()
+                    .map(|r| r.trim().starts_with('@'))
+                    .unwrap_or(false);
+                let resolved_indirect = raw_name.as_deref().and_then(resolve_indirect_string);
+                let name = match resolved_indirect.as_deref() {
+                    Some(resolved) => strip_accelerator(resolved),
+                    None => friendly_display_name(raw_name.as_ref(), &verb),
+                };
+                if looks_indirect && resolved_indirect.is_none() {
+                    unresolved_names += 1;
+                }
                 let command = vk.open_subkey("command").ok().and_then(|c| default_value(&c));
+                let app = friendly_location(
+                    command.as_deref().and_then(program_from_command).as_deref(),
+                );
                 let is_submenu = has_value(&vk, "SubCommands");
 
                 let machine_key = open_read(
@@ -560,6 +713,7 @@ pub fn scan() -> Result<ScanResult, String> {
                     id: format!("v|{}|{}", scope.key, verb),
                     kind: "verb".into(),
                     name,
+                    app,
                     scopes: vec![scope.label.to_string()],
                     clsid: None,
                     dll: None,
@@ -587,13 +741,16 @@ pub fn scan() -> Result<ScanResult, String> {
             (false, true) => "Machine",
             (false, false) => "Unknown",
         };
+        let dll = clsid_dll(&hkcr, &clsid);
+        let app = friendly_location(dll.as_deref());
         entries.push(Entry {
             id: format!("h|{clsid}"),
             kind: "handler".into(),
-            name: clsid_display_name(&hkcr, &clsid, &acc.label, &approved),
+            name: strip_accelerator(&clsid_display_name(&hkcr, &clsid, &acc.label, &approved)),
+            app,
             scopes: acc.scopes.into_iter().collect(),
             clsid: Some(clsid.clone()),
-            dll: clsid_dll(&hkcr, &clsid),
+            dll,
             command: None,
             source: source.into(),
             state: state.into(),
@@ -608,6 +765,9 @@ pub fn scan() -> Result<ScanResult, String> {
             .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
     });
 
+    if unresolved_names > 0 {
+        info!(target: "registry", "scan: {unresolved_names} indirect name(s) could not be resolved — showing the registry key name instead");
+    }
     if !warnings.is_empty() {
         warn!(target: "registry", "scan produced {} warnings: {}", warnings.len(), warnings.join(" | "));
     }
