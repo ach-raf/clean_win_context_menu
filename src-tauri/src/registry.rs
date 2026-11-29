@@ -77,6 +77,8 @@ pub struct Entry {
     /// Human-readable display name (indirect strings like `@shell32.dll,-8506`
     /// are resolved to their real text, e.g. "Open in Terminal").
     pub name: String,
+    /// Raw registry label for shell-extension handlers (detail view only).
+    pub label: Option<String>,
     /// Friendly one-line origin, e.g. "C:\Program Files\WizTree" or
     /// "Windows · shell32.dll". Shown as the secondary line in the UI.
     pub app: Option<String>,
@@ -527,11 +529,82 @@ fn clsid_display_name(
     fallback_label: &str,
     approved: &BTreeMap<String, String>,
 ) -> String {
-    hkcr.open_subkey(format!("CLSID\\{clsid}"))
-        .ok()
-        .and_then(|k| default_value(&k))
-        .or_else(|| approved.get(clsid).cloned())
-        .unwrap_or_else(|| fallback_label.to_string())
+    handler_display_name(
+        hkcr.open_subkey(format!("CLSID\\{clsid}"))
+            .ok()
+            .and_then(|k| default_value(&k))
+            .as_deref(),
+        fallback_label,
+        approved.get(clsid).map(|s| s.as_str()),
+    )
+}
+
+/// Does this string carry no usable information (GUID, empty, cryptic)?
+fn looks_like_junk(s: &str) -> bool {
+    let t = s.trim();
+    if t.len() < 4 {
+        return true;
+    }
+    let hexish = t
+        .chars()
+        .all(|c| c.is_ascii_hexdigit() || c == '-' || c == '{' || c == '}' || c == ' ');
+    hexish && t.matches('-').count() >= 4
+}
+
+/// "Adobe.Acrobat.ContextMenu" -> "Adobe Acrobat Context Menu",
+/// "MEGASyncExt" -> "MEGA Sync Ext", "{90AA3A4E-...}" -> junk.
+fn prettify_label(label: &str) -> String {
+    let dotted = label.replace('.', " ");
+    let chars: Vec<char> = dotted.chars().collect();
+    let mut out = String::with_capacity(dotted.len() + 8);
+    for (i, c) in chars.iter().enumerate() {
+        if c.is_uppercase() && i > 0 {
+            let prev = chars[i - 1];
+            let next = chars.get(i + 1).copied();
+            let boundary = prev.is_lowercase()
+                || prev.is_ascii_digit()
+                || (prev.is_uppercase() && next.is_some_and(|n| n.is_lowercase()));
+            if boundary {
+                out.push(' ');
+            }
+        }
+        out.push(*c);
+    }
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Clean one candidate display name.
+fn clean_candidate(s: &str) -> String {
+    let mut out = strip_accelerator(s).trim().to_string();
+    for suffix in [" Class", " class"] {
+        if let Some(stripped) = out.strip_suffix(suffix) {
+            out = stripped.trim().to_string();
+        }
+    }
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Pick the most human name for a shell-extension handler from its
+/// candidates: CLSID default name, prettified registry label, Approved
+/// description. Honest fallback when everything is junk.
+fn handler_display_name(
+    clsid_default: Option<&str>,
+    label: &str,
+    approved: Option<&str>,
+) -> String {
+    let prettified = prettify_label(label);
+    for candidate in [
+        clsid_default.map(clean_candidate),
+        Some(clean_candidate(&prettified)),
+        approved.map(clean_candidate),
+    ] {
+        if let Some(c) = candidate {
+            if !looks_like_junk(&c) {
+                return c;
+            }
+        }
+    }
+    "Unknown app extension".to_string()
 }
 
 fn clsid_dll(hkcr: &RegKey, clsid: &str) -> Option<String> {
@@ -609,7 +682,8 @@ pub fn scan() -> Result<ScanResult, String> {
                     entries.push(Entry {
                         id: format!("x|{}|{}", scope.key, label),
                         kind: "handler".into(),
-                        name: strip_accelerator(&label),
+                        name: handler_display_name(None, &label, None),
+                        label: Some(label.clone()),
                         app: None,
                         scopes: vec![scope.label.to_string()],
                         clsid: None,
@@ -713,6 +787,7 @@ pub fn scan() -> Result<ScanResult, String> {
                     id: format!("v|{}|{}", scope.key, verb),
                     kind: "verb".into(),
                     name,
+                    label: None,
                     app,
                     scopes: vec![scope.label.to_string()],
                     clsid: None,
@@ -746,7 +821,8 @@ pub fn scan() -> Result<ScanResult, String> {
         entries.push(Entry {
             id: format!("h|{clsid}"),
             kind: "handler".into(),
-            name: strip_accelerator(&clsid_display_name(&hkcr, &clsid, &acc.label, &approved)),
+            name: clsid_display_name(&hkcr, &clsid, &acc.label, &approved),
+            label: Some(acc.label.clone()),
             app,
             scopes: acc.scopes.into_iter().collect(),
             clsid: Some(clsid.clone()),
@@ -901,11 +977,37 @@ fn toggle_handler(clsid: &str, enable: bool, backups_root: &Path) -> Result<Togg
     }
 }
 
+/// Validate a classes key path used to build a registry write path.
+/// Allowed: the six scan scopes, a single progid key ("pngfile"), or
+/// "SystemFileAssociations\<ext>". Everything else is rejected.
+fn validate_classes_key(scope: &str) -> Result<(), String> {
+    if SCOPES.iter().any(|s| s.key == scope) {
+        return Ok(());
+    }
+    let parts: Vec<&str> = scope.split('\\').collect();
+    if parts.is_empty() || parts.len() > 2 {
+        return Err(format!("unsupported registry key: {scope}"));
+    }
+    if parts.len() == 2 && parts[0] != "SystemFileAssociations" {
+        return Err(format!("unsupported registry key: {scope}"));
+    }
+    for part in parts {
+        if part.is_empty() || part.len() > 80 || part.contains("..") || part.contains('\0') {
+            return Err(format!("unsupported registry key: {scope}"));
+        }
+        if !part
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "_.+- ()".contains(c))
+        {
+            return Err(format!("unsupported registry key: {scope}"));
+        }
+    }
+    Ok(())
+}
+
 fn toggle_verb(scope: &str, verb: &str, enable: bool, backups_root: &Path) -> Result<ToggleResult, String> {
     // Validate inputs — we are about to build a registry path out of them.
-    if !SCOPES.iter().any(|s| s.key == scope) {
-        return Err(format!("unknown scope: {scope}"));
-    }
+    validate_classes_key(scope)?;
     if verb.is_empty() || verb.len() > 200 || verb.contains('\\') || verb.contains('\0') || verb.starts_with('.') {
         return Err("invalid menu-item name".into());
     }
@@ -999,5 +1101,267 @@ fn toggle_verb(scope: &str, verb: &str, enable: bool, backups_root: &Path) -> Re
             message: format!("Hidden “{verb}” from the right-click menu. Restart Explorer to apply everywhere."),
             backup_dir: dir.display().to_string(),
         })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// "What does a real menu look like?" — compose an actual right-click menu
+// for a file type / folder / the desktop, straight from the registry.
+// ---------------------------------------------------------------------------
+
+#[derive(Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct PreviewItem {
+    /// What the user actually reads in the menu.
+    pub name: String,
+    /// "handler" | "verb"
+    pub kind: String,
+    /// True when currently hidden — dimmed in the preview, absent in Explorer.
+    pub hidden: bool,
+    /// Toggle id compatible with toggle() — None when not hideable from here.
+    pub entry_id: Option<String>,
+    /// Which registry layer contributed it (tooltip).
+    pub origin: String,
+    pub note: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MenuPreview {
+    pub title: String,
+    pub items: Vec<PreviewItem>,
+}
+
+/// Load the Approved CLSID descriptions once per call (small table).
+fn load_approved() -> BTreeMap<String, String> {
+    open_read(HKEY_LOCAL_MACHINE, APPROVED_PATH)
+        .map(|k| {
+            k.enum_values()
+                .flatten()
+                .map(|(n, v)| {
+                    let description = describe_value(&n, &v).data;
+                    (n, description)
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn load_blocked(root: HKEY, path: &str) -> BTreeSet<String> {
+    open_read(root, path)
+        .map(|k| k.enum_values().flatten().map(|(n, _)| n).collect())
+        .unwrap_or_default()
+}
+
+/// The progid Windows uses for `ext`, honoring the user's "Open with" choice.
+fn progid_for_extension(hkcr: &RegKey, ext: &str) -> Option<String> {
+    if let Ok(k) = hkcr.open_subkey(ext) {
+        if let Some(p) = default_value(&k) {
+            return Some(p);
+        }
+    }
+    let user_choice = format!(
+        r"Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\{ext}\UserChoice"
+    );
+    open_read(HKEY_CURRENT_USER, &user_choice)
+        .and_then(|k| default_value(&k))
+        .filter(|p| hkcr.open_subkey(p).is_ok())
+}
+
+/// Compose what Explorer shows when right-clicking `target`:
+/// ".png" (a file of this type), "folder", or "background".
+pub fn preview_menu(target: &str) -> Result<MenuPreview, String> {
+    let hkcr = RegKey::predef(HKEY_CLASSES_ROOT);
+    let approved = load_approved();
+    let blocked_user = load_blocked(HKEY_CURRENT_USER, BLOCKED_USER_PATH);
+    let blocked_machine = load_blocked(HKEY_LOCAL_MACHINE, BLOCKED_MACHINE_PATH);
+
+    let mut base_keys: Vec<(String, String)> = Vec::new();
+    let title = match target {
+        "folder" => {
+            base_keys.push(("Directory".into(), "folders on disk".into()));
+            base_keys.push(("Folder".into(), "folders (generic)".into()));
+            base_keys.push(("AllFilesystemObjects".into(), "all objects".into()));
+            base_keys.push(("*".into(), "all files".into()));
+            "When you right-click a folder".to_string()
+        }
+        "background" => {
+            base_keys.push(("Directory\\Background".into(), "folder background".into()));
+            "When you right-click empty space in a folder or the desktop".to_string()
+        }
+        ext if ext.starts_with('.') => {
+            let ext = ext.to_ascii_lowercase();
+            if ext.len() > 16
+                || !ext[1..]
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_')
+            {
+                return Err(format!("unsupported file extension: {ext}"));
+            }
+            if let Some(progid) = progid_for_extension(&hkcr, &ext) {
+                base_keys.push((progid.clone(), format!("{ext} file type")));
+            }
+            base_keys.push((
+                format!("SystemFileAssociations\\{ext}"),
+                format!("{ext}-specific"),
+            ));
+            base_keys.push(("*".into(), "all files".into()));
+            base_keys.push(("AllFilesystemObjects".into(), "all objects".into()));
+            format!("When you right-click a {ext} file")
+        }
+        other => return Err(format!("unknown preview target: {other}")),
+    };
+
+    let mut items: Vec<PreviewItem> = Vec::new();
+    let mut seen_verbs: BTreeSet<String> = BTreeSet::new();
+    let mut seen_clsids: BTreeSet<String> = BTreeSet::new();
+
+    for (key_path, origin) in &base_keys {
+        // --- static menu items (verbs) -----------------------------------
+        let verbs_path = format!("{key_path}\\shell");
+        if let Ok(key) = hkcr.open_subkey(&verbs_path) {
+            for item in key.enum_keys() {
+                let verb = match item {
+                    Ok(v) => v,
+                    Err(_) => continue,
+                };
+                let Ok(vk) = key.open_subkey(&verb) else {
+                    continue;
+                };
+                let raw_name = value_string(&vk, "MUIVerb").or_else(|| default_value(&vk));
+                let command = vk.open_subkey("command").ok().and_then(|c| default_value(&c));
+                let is_submenu = has_value(&vk, "SubCommands");
+                // Skip empty non-verbs: nothing would render in Explorer.
+                if raw_name.is_none() && command.is_none() && !is_submenu {
+                    continue;
+                }
+                let resolved_indirect = raw_name.as_deref().and_then(resolve_indirect_string);
+                let name = match resolved_indirect {
+                    Some(resolved) => strip_accelerator(&resolved),
+                    None => friendly_display_name(raw_name.as_ref(), &verb),
+                };
+                // Same visible text = one row in the real menu; keep first.
+                if !seen_verbs.insert(name.to_lowercase()) {
+                    continue;
+                }
+
+                let machine_key = open_read(
+                    HKEY_LOCAL_MACHINE,
+                    &format!("{MACHINE_CLASSES}\\{key_path}\\shell\\{verb}"),
+                );
+                let overlay_key = open_read(
+                    HKEY_CURRENT_USER,
+                    &format!("{USER_CLASSES}\\{key_path}\\shell\\{verb}"),
+                );
+                let machine_disabled = machine_key
+                    .as_ref()
+                    .map(|k| has_value(k, "LegacyDisable") || has_value(k, "Hidden"))
+                    .unwrap_or(false);
+                let overlay_disabled = overlay_key
+                    .as_ref()
+                    .map(|k| has_value(k, "LegacyDisable"))
+                    .unwrap_or(false);
+                let hidden = machine_disabled || overlay_disabled;
+
+                let mut note = if is_submenu {
+                    Some("Opens a submenu".to_string())
+                } else {
+                    None
+                };
+                if has_value(&vk, "Extended") {
+                    note = Some(match note {
+                        Some(n) => format!("{n}; only shows with Shift held"),
+                        None => "Only shows with Shift held".to_string(),
+                    });
+                }
+
+                items.push(PreviewItem {
+                    name,
+                    kind: "verb".into(),
+                    hidden,
+                    entry_id: Some(format!("v|{key_path}|{verb}")),
+                    origin: origin.clone(),
+                    note,
+                });
+            }
+        }
+
+        // --- shell-extension handlers ------------------------------------
+        let handlers_path = format!("{key_path}\\shellex\\ContextMenuHandlers");
+        if let Ok(key) = hkcr.open_subkey(&handlers_path) {
+            for item in key.enum_keys() {
+                let label = match item {
+                    Ok(l) => l,
+                    Err(_) => continue,
+                };
+                let Ok(sub) = key.open_subkey(&label) else {
+                    continue;
+                };
+                let Some(clsid) = default_value(&sub) else {
+                    items.push(PreviewItem {
+                        name: handler_display_name(None, &label, None),
+                        kind: "handler".into(),
+                        hidden: false,
+                        entry_id: None,
+                        origin: origin.clone(),
+                        note: Some("No CLSID — cannot be hidden from here".into()),
+                    });
+                    continue;
+                };
+                if !seen_clsids.insert(clsid.to_lowercase()) {
+                    continue;
+                }
+                let hidden = blocked_user.contains(&clsid) || blocked_machine.contains(&clsid);
+                let dll = clsid_dll(&hkcr, &clsid);
+                items.push(PreviewItem {
+                    name: handler_display_name(
+                        hkcr.open_subkey(format!("CLSID\\{clsid}"))
+                            .ok()
+                            .and_then(|k| default_value(&k))
+                            .as_deref(),
+                        &label,
+                        approved.get(&clsid).map(|s| s.as_str()),
+                    ),
+                    kind: "handler".into(),
+                    hidden,
+                    entry_id: Some(format!("h|{clsid}")),
+                    origin: origin.clone(),
+                    note: dll.as_deref().map(|d| format!("Library: {d}")),
+                });
+            }
+        }
+    }
+
+    Ok(MenuPreview { title, items })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preview_png_lists_items_with_clean_names() {
+        let preview = preview_menu(".png").expect("preview .png");
+        assert!(preview.items.len() >= 5, "expected a real menu, got {:?}", preview.items.len());
+        for item in &preview.items {
+            assert!(!item.name.is_empty());
+            assert!(!item.name.contains('@'), "unresolved name: {}", item.name);
+            assert!(!looks_like_junk(&item.name) || item.kind == "verb", "junk name leaked: {}", item.name);
+        }
+    }
+
+    #[test]
+    fn preview_background_and_folder_work() {
+        assert!(!preview_menu("background").expect("background").items.is_empty());
+        assert!(!preview_menu("folder").expect("folder").items.is_empty());
+    }
+
+    #[test]
+    fn junk_detection_works() {
+        assert!(looks_like_junk("{90AA3A4E-1CBA-4233-B8BB-535773D48449}"));
+        assert!(looks_like_junk(""));
+        assert!(!looks_like_junk("7-Zip"));
+        assert!(!looks_like_junk("Adobe Acrobat Context Menu"));
+        assert_eq!(prettify_label("Adobe.Acrobat.ContextMenu"), "Adobe Acrobat Context Menu");
     }
 }

@@ -39,6 +39,7 @@ fn main() {
             toggle_entry,
             restart_explorer,
             open_backups_folder,
+            preview_menu,
         ])
         .run(tauri::generate_context!())
         .expect("fatal: Tauri application failed to run");
@@ -88,6 +89,14 @@ fn restart_explorer() -> Result<String, String> {
         .map_err(|e| format!("failed to relaunch explorer: {e}"))?;
     info!("restart_explorer: explorer relaunch issued");
     Ok("Explorer restarted — right-click menus now reflect your changes.".into())
+}
+
+#[tauri::command]
+fn preview_menu(target: String) -> Result<registry::MenuPreview, String> {
+    info!("preview_menu: target={target}");
+    let result = registry::preview_menu(&target)?;
+    info!("preview_menu: {} items for {target}", result.items.len());
+    Ok(result)
 }
 
 #[tauri::command]

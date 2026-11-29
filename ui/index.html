@@ -31,6 +31,7 @@
           <p id="catSub" class="muted">Reading your registry…</p>
         </div>
         <div class="head-tools">
+          <button id="previewBtn" class="toolbtn" title="See what your menu really looks like for a file type, folder or the desktop">Preview a real menu</button>
           <input id="search" type="search" placeholder="Search" autocomplete="off" spellcheck="false" aria-label="Search menu entries" />
           <button id="refreshBtn" class="iconbtn" title="Re-read from the registry" aria-label="Refresh">⟳</button>
         </div>
@@ -65,6 +66,26 @@
         <p>Items marked <b>needs administrator</b> were changed system-wide with admin rights. This app shows them but can’t change them.</p>
         <p class="muted small">Backups: %LOCALAPPDATA%\com.contextmenumanager.app\backups<br>Log: %LOCALAPPDATA%\com.contextmenumanager.app\logs</p>
       </div>
+    </div>
+  </div>
+
+  <div id="previewOverlay" class="overlay hidden">
+    <div class="modal preview-modal" role="dialog" aria-labelledby="previewHeading">
+      <div class="modal-head">
+        <div>
+          <h2 id="previewHeading">A real right-click menu</h2>
+          <p class="muted small" id="previewTitle">…</p>
+        </div>
+        <button id="previewClose" class="iconbtn" aria-label="Close preview">✕</button>
+      </div>
+      <div class="preview-presets" id="previewPresets"></div>
+      <div class="menu-mock" id="previewList"></div>
+      <p class="muted small preview-note">
+        Composed live from your registry — this is what Explorer reads when you right-click.
+        Dimmed rows are hidden by you and won’t appear in the real menu; flip a switch right here
+        to change them. Explorer adds a few dynamic entries itself (like “Open with” suggestions)
+        — those can’t be listed.
+      </p>
     </div>
   </div>
 

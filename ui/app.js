@@ -19,7 +19,7 @@
     q: '',
     expanded: new Set(), // entry ids with open details
     busy: false,
-    lastBackupDir: null,
+    preview: { target: '.png', items: [], title: '' },
   };
 
   // Sidebar definition. `backend` = scope label coming from the Rust scan.
@@ -296,6 +296,7 @@
     if (e.command) detail.append(row('Runs', e.command));
     if (e.dll) detail.append(row('Library', e.dll));
     if (e.clsid) detail.append(row('CLSID', e.clsid));
+    if (e.label) detail.append(row('Registry name', e.label));
     detail.append(row('Registered', e.source, false));
     detail.append(row('Appears on', (e.scopes || []).join(', '), false));
     if (e.state === 'off_machine') {
@@ -307,24 +308,31 @@
 
   // ---------- actions ----------
 
-  async function doToggle(e, enable, swEl) {
-    if (!canToggle(e)) return;
+  /** Shared hide/restore core. Returns true on success. */
+  async function runToggle(id, displayName, enable, swEl) {
+    if (state.busy) return false;
     state.busy = true;
     hideNotes();
-    // Optimistic flip; refresh() will confirm or revert.
-    swEl.setAttribute('aria-checked', enable ? 'true' : 'false');
+    if (swEl) swEl.setAttribute('aria-checked', enable ? 'true' : 'false');
     try {
-      const result = await invoke('toggle_entry', { id: e.id, enable });
-      state.lastBackupDir = result.backupDir;
+      const result = await invoke('toggle_entry', { id, enable });
       showNote(result.message, {
         action: { label: 'Restart Explorer', onClick: restartExplorer },
       });
+      return true;
     } catch (err) {
-      showError(`Couldn't ${enable ? 'restore' : 'hide'} “${e.name}”: ${err}`);
+      if (swEl) swEl.setAttribute('aria-checked', enable ? 'false' : 'true');
+      showError(`Couldn't ${enable ? 'restore' : 'hide'} “${displayName}”: ${err}`);
+      return false;
     } finally {
       state.busy = false;
-      await refresh();
     }
+  }
+
+  async function doToggle(e, enable, swEl) {
+    if (!canToggle(e)) return;
+    await runToggle(e.id, e.name, enable, swEl);
+    await refresh();
   }
 
   async function restartExplorer() {
@@ -350,6 +358,90 @@
     }
   }
 
+  // ---------- menu preview ----------
+
+  const PRESETS = [
+    { label: 'A .png image', target: '.png' },
+    { label: 'A folder', target: 'folder' },
+    { label: 'The desktop / background', target: 'background' },
+  ];
+
+  async function loadPreview(target = state.preview.target) {
+    state.preview.target = target;
+    renderPresets();
+    const list = $('previewList');
+    list.replaceChildren();
+    $('previewTitle').textContent = 'Reading the registry…';
+    try {
+      const result = await invoke('preview_menu', { target });
+      state.preview.items = result.items || [];
+      $('previewTitle').textContent = (result.title || '') + '.';
+      renderPreviewItems();
+    } catch (err) {
+      $('previewTitle').textContent = `Couldn't build the preview: ${err}`;
+    }
+  }
+
+  function renderPresets() {
+    const wrap = $('previewPresets');
+    wrap.replaceChildren();
+    for (const p of PRESETS) {
+      const btn = el('button', 'preset' + (state.preview.target === p.target ? ' active' : ''), p.label);
+      btn.addEventListener('click', () => loadPreview(p.target));
+      wrap.append(btn);
+    }
+    const input = el('input', 'preset preset-ext');
+    input.type = 'search';
+    input.placeholder = '.pdf, .jpg…';
+    input.setAttribute('aria-label', 'Any file type — type an extension and press Enter');
+    input.value = PRESETS.some((p) => p.target === state.preview.target) ? '' : state.preview.target;
+    input.addEventListener('keydown', (ev) => {
+      if (ev.key !== 'Enter') return;
+      let v = input.value.trim().toLowerCase();
+      if (v && !v.startsWith('.')) v = '.' + v;
+      if (v && v.length > 1) loadPreview(v);
+    });
+    wrap.append(input);
+  }
+
+  function renderPreviewItems() {
+    const list = $('previewList');
+    list.replaceChildren();
+    if (!state.preview.items.length) {
+      list.append(el('div', 'empty', 'Nothing found for this choice.'));
+      return;
+    }
+    for (const item of state.preview.items) {
+      const row = el('div', 'mi' + (item.hidden ? ' dim' : ''));
+      row.title = [item.origin && `From: ${item.origin}`, item.note]
+        .filter(Boolean).join('\n');
+      row.append(el('span', 'miname', item.name));
+      if (item.note && /submenu|Shift/i.test(item.note)) {
+        row.append(el('span', 'minote', item.note));
+      }
+      if (item.hidden) row.append(el('span', 'hiddentag', 'hidden'));
+      if (item.entryId) {
+        const sw = el('button', 'switch');
+        sw.setAttribute('role', 'switch');
+        sw.setAttribute('aria-checked', item.hidden ? 'false' : 'true');
+        sw.setAttribute('aria-label', `${item.hidden ? 'Restore' : 'Hide'} ${item.name}`);
+        sw.addEventListener('click', async (ev) => {
+          ev.stopPropagation();
+          sw.disabled = true;
+          const ok = await runToggle(item.entryId, item.name, !item.hidden, sw);
+          if (ok) {
+            await refresh();
+            await loadPreview();
+          } else {
+            sw.disabled = false;
+          }
+        });
+        row.append(sw);
+      }
+      list.append(row);
+    }
+  }
+
   // ---------- wiring ----------
 
   let searchTimer = null;
@@ -371,6 +463,15 @@
   $('helpClose').addEventListener('click', () => $('helpOverlay').classList.add('hidden'));
   $('helpOverlay').addEventListener('click', (ev) => {
     if (ev.target === $('helpOverlay')) $('helpOverlay').classList.add('hidden');
+  });
+
+  $('previewBtn').addEventListener('click', () => {
+    $('previewOverlay').classList.remove('hidden');
+    loadPreview();
+  });
+  $('previewClose').addEventListener('click', () => $('previewOverlay').classList.add('hidden'));
+  $('previewOverlay').addEventListener('click', (ev) => {
+    if (ev.target === $('previewOverlay')) $('previewOverlay').classList.add('hidden');
   });
 
   refresh();
