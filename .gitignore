@@ -1,0 +1,8 @@
+# Rust build output
+/src-tauri/target/
+
+# Tauri generated schemas
+/src-tauri/gen/
+
+# Local scratch
+*.log

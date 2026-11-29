@@ -1,0 +1,6 @@
+{
+  "identifier": "default",
+  "description": "Capabilities for the main window (core APIs only; app commands need no extra permissions)",
+  "windows": ["main"],
+  "permissions": ["core:default"]
+}

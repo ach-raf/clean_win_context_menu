@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Context Menu Manager</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="logo" aria-hidden="true"><span></span><span></span><span class="short"></span></div>
+      <div>
+        <h1>Context Menu Manager</h1>
+        <p id="subtitle">Reading your registry…</p>
+      </div>
+    </div>
+    <div class="top-actions">
+      <button id="refreshBtn" class="btn ghost" title="Re-read the registry">Refresh</button>
+      <button id="backupsBtn" class="btn ghost" title="Open the folder where every change is backed up">Backups</button>
+      <button id="restartBtn" class="btn accent" title="Close and relaunch Explorer so changes take effect everywhere">Restart Explorer</button>
+    </div>
+  </header>
+
+  <div id="errorBanner" class="banner hidden"></div>
+
+  <div class="hint">
+    <strong>How this works:</strong>
+    everything below appears in your right-click menus.
+    <b>Hide</b> removes it system-wide — reversibly, with a full backup saved first.
+    <b>Restore</b> brings it back. No admin rights needed, nothing is uninstalled.
+  </div>
+
+  <div class="toolbar">
+    <input id="search" type="search" placeholder="Search name, DLL, command, CLSID…" autocomplete="off" spellcheck="false" />
+    <div class="chip-row" id="scopeChips" title="Filter by which file type the entry targets"></div>
+    <div class="chip-row" id="kindChips"></div>
+    <div class="chip-row" id="statusChips"></div>
+  </div>
+
+  <main id="list" aria-live="polite"></main>
+
+  <footer class="statusbar">
+    <span id="statusLine">Ready</span>
+    <span id="countLine" class="muted"></span>
+  </footer>
+
+  <div id="loading" class="loading"><div class="spinner"></div>Reading your registry…</div>
+
+  <script src="app.js"></script>
+</body>
+</html>

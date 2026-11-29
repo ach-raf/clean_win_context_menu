@@ -1,0 +1,21 @@
+[package]
+name = "clean-context-menu"
+version = "0.1.0"
+description = "See, hide and restore Windows right-click menu entries — reversibly, without admin rights."
+edition = "2021"
+rust-version = "1.77"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+winreg = "0.52"
+log = { version = "0.4", features = ["std", "alloc"] }
+
+[profile.release]
+strip = true
+lto = true
+codegen-units = 1

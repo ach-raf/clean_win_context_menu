@@ -1,0 +1,843 @@
+//! All Windows registry interaction for the Context Menu Manager.
+//!
+//! Everything works WITHOUT admin rights, and every change is reversible:
+//!
+//! * Shell-extension DLL handlers are hidden by adding their CLSID to
+//!   `HKCU\Software\Microsoft\Windows\CurrentVersion\Shell Extensions\Blocked`.
+//!   Explorer refuses to load a blocked CLSID, in every app, system-wide.
+//!   (This is the same mechanism used to neutralise the Adobe/OneDrive
+//!   menu DLLs that froze right-click and stalled network apps.)
+//! * Classic (static) menu items are hidden by creating
+//!   `HKCU\Software\Classes\<scope>\shell\<verb>` with an empty `LegacyDisable`
+//!   value. HKCU\Classes is merged over HKCR, so the verb disappears.
+//!
+//! Safety: before ANY mutation, a 100% snapshot (every value, every subkey,
+//! recursively) of each key about to be touched is written to
+//! `snapshot.json`, plus a regedit-importable `undo.reg`, into a per-action
+//! backup folder. Only after both files are on disk does the app touch the
+//! registry. The reverse action (hide <-> restore) uses only values this app
+//! created — it never deletes or overwrites foreign data without a snapshot.
+
+use log::{error, info, warn};
+use serde::Serialize;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+use winreg::enums::*;
+use winreg::{RegKey, RegValue, HKEY};
+
+// ---------------------------------------------------------------------------
+// Registry constants
+// ---------------------------------------------------------------------------
+
+/// Per-user block list for shell extensions (no admin needed to write).
+const BLOCKED_USER_PATH: &str =
+    r"Software\Microsoft\Windows\CurrentVersion\Shell Extensions\Blocked";
+/// Machine-wide block list (written by admin tools). Read-only for us.
+const BLOCKED_MACHINE_PATH: &str =
+    r"SOFTWARE\Microsoft\Windows\CurrentVersion\Shell Extensions\Blocked";
+/// Human descriptions of shell-extension CLSIDs.
+const APPROVED_PATH: &str =
+    r"SOFTWARE\Microsoft\Windows\CurrentVersion\Shell Extensions\Approved";
+const USER_CLASSES: &str = r"Software\Classes";
+const MACHINE_CLASSES: &str = r"SOFTWARE\Classes";
+
+struct ScopeDef {
+    key: &'static str,
+    label: &'static str,
+}
+
+/// Registry scopes that together decide what shows in a right-click menu for
+/// different types of files/folders/drives.
+const SCOPES: &[ScopeDef] = &[
+    ScopeDef { key: "*", label: "All file types" },
+    ScopeDef { key: "AllFilesystemObjects", label: "All filesystem objects" },
+    ScopeDef { key: "Folder", label: "Folders (any)" },
+    ScopeDef { key: "Directory", label: "Folders on disk" },
+    ScopeDef { key: "Directory\\Background", label: "Folder background" },
+    ScopeDef { key: "Drive", label: "Drives" },
+];
+
+// ---------------------------------------------------------------------------
+// Data types sent to the UI (serde camelCase so JS reads natural names)
+// ---------------------------------------------------------------------------
+
+#[derive(Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct Entry {
+    /// Stable id used by toggle(): "h|{clsid}" (handler), "v|<scope>|<verb>"
+    /// (menu item) or "x|<scope>|<label>" (broken handler without a CLSID).
+    pub id: String,
+    /// "handler" (shell-extension DLL) | "verb" (classic menu item)
+    pub kind: String,
+    pub name: String,
+    /// Human scope labels this entry appears under.
+    pub scopes: Vec<String>,
+    pub clsid: Option<String>,
+    pub dll: Option<String>,
+    pub command: Option<String>,
+    /// "Machine" | "User" | "Machine+User" | "Unknown"
+    pub source: String,
+    /// "on" | "off_user" | "off_machine" | "broken"
+    pub state: String,
+    pub note: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScanResult {
+    pub entries: Vec<Entry>,
+    pub warnings: Vec<String>,
+    pub blocked_user_count: usize,
+    pub blocked_machine_count: usize,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ToggleResult {
+    pub message: String,
+    pub backup_dir: String,
+}
+
+// ---------------------------------------------------------------------------
+// Small read helpers
+// ---------------------------------------------------------------------------
+
+fn open_read(root: HKEY, path: &str) -> Option<RegKey> {
+    RegKey::predef(root).open_subkey(path).ok()
+}
+
+fn default_value(key: &RegKey) -> Option<String> {
+    key.get_value::<String, _>("").ok().filter(|s| !s.trim().is_empty())
+}
+
+fn value_string(key: &RegKey, name: &str) -> Option<String> {
+    key.get_value::<String, _>(name).ok().filter(|s| !s.trim().is_empty())
+}
+
+/// Does a value exist under `key` (any type)?
+fn has_value(key: &RegKey, name: &str) -> bool {
+    key.get_raw_value(name).is_ok()
+}
+
+// ---------------------------------------------------------------------------
+// Snapshot / backup machinery (written BEFORE any mutation)
+// ---------------------------------------------------------------------------
+
+#[derive(Serialize, Clone)]
+struct ValueSnapshot {
+    name: String,
+    reg_type: String,
+    /// Decoded, human-readable data.
+    data: String,
+    /// Raw bytes as hex, so nothing is lost in decoding.
+    raw_hex: String,
+}
+
+#[derive(Serialize)]
+struct KeySnapshot {
+    path: String,
+    existed: bool,
+    values: Vec<ValueSnapshot>,
+    subkeys: Vec<KeySnapshot>,
+}
+
+#[derive(Serialize)]
+struct BackupFile {
+    created_utc: String,
+    action: String,
+    entry_id: String,
+    keys: Vec<KeySnapshot>,
+    how_to_restore: String,
+}
+
+fn decode_utf16(bytes: &[u8]) -> String {
+    let units: Vec<u16> = bytes
+        .chunks_exact(2)
+        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .collect();
+    String::from_utf16_lossy(&units).trim_end_matches('\0').to_string()
+}
+
+fn bytes4(b: &[u8]) -> [u8; 4] {
+    let mut a = [0u8; 4];
+    for (i, v) in b.iter().take(4).enumerate() {
+        a[i] = *v;
+    }
+    a
+}
+
+fn bytes8(b: &[u8]) -> [u8; 8] {
+    let mut a = [0u8; 8];
+    for (i, v) in b.iter().take(8).enumerate() {
+        a[i] = *v;
+    }
+    a
+}
+
+fn describe_value(name: &str, value: &RegValue) -> ValueSnapshot {
+    let raw_hex: String = value.bytes.iter().map(|b| format!("{b:02x}")).collect();
+    let (reg_type, data) = match value.vtype {
+        REG_SZ => ("REG_SZ", decode_utf16(&value.bytes)),
+        REG_EXPAND_SZ => ("REG_EXPAND_SZ", decode_utf16(&value.bytes)),
+        REG_DWORD => ("REG_DWORD", format!("{}", u32::from_le_bytes(bytes4(&value.bytes)))),
+        REG_QWORD => ("REG_QWORD", format!("{}", u64::from_le_bytes(bytes8(&value.bytes)))),
+        REG_MULTI_SZ => ("REG_MULTI_SZ", decode_utf16(&value.bytes).replace('\0', " | ")),
+        _ => ("REG_BINARY", raw_hex.clone()),
+    };
+    ValueSnapshot {
+        name: name.to_string(),
+        reg_type: reg_type.to_string(),
+        data,
+        raw_hex,
+    }
+}
+
+/// Recursively snapshot a full key subtree (all values, all subkeys).
+fn snapshot_tree(root: HKEY, path: &str) -> KeySnapshot {
+    match RegKey::predef(root).open_subkey(path) {
+        Err(_) => KeySnapshot {
+            path: path.to_string(),
+            existed: false,
+            values: Vec::new(),
+            subkeys: Vec::new(),
+        },
+        Ok(key) => {
+            let mut values = Vec::new();
+            for item in key.enum_values() {
+                match item {
+                    Ok((name, val)) => values.push(describe_value(&name, &val)),
+                    Err(e) => warn!(target: "backup", "snapshot {path}: skipping unreadable value: {e}"),
+                }
+            }
+            let mut subkeys = Vec::new();
+            for item in key.enum_keys() {
+                match item {
+                    Ok(name) => subkeys.push(snapshot_tree(root, &format!("{path}\\{name}"))),
+                    Err(e) => warn!(target: "backup", "snapshot {path}: skipping unreadable subkey: {e}"),
+                }
+            }
+            KeySnapshot { path: path.to_string(), existed: true, values, subkeys }
+        }
+    }
+}
+
+fn utc_now_string() -> String {
+    let d = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+    let secs = d.as_secs();
+    let (days, rem) = ((secs / 86_400) as i64, secs % 86_400);
+    let (h, mi, s) = (rem / 3_600, (rem % 3_600) / 60, rem % 60);
+    // Howard Hinnant's civil-from-days algorithm (UTC).
+    let z = days + 719_468;
+    let era = z / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let dd = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    format!("{y:04}-{m:02}-{dd:02}T{h:02}:{mi:02}:{s:02}Z")
+}
+
+fn utc_now_compact() -> String {
+    utc_now_string()
+        .replace(['T', ':'], "-")
+        .trim_end_matches('Z')
+        .to_string()
+}
+
+fn new_backup_dir(root: &Path, action: &str) -> Result<PathBuf, String> {
+    let ts = utc_now_compact();
+    let mut dir = root.join(format!("{ts}-{action}"));
+    let mut n = 1;
+    while dir.exists() {
+        n += 1;
+        dir = root.join(format!("{ts}-{action}-{n}"));
+    }
+    fs::create_dir_all(&dir)
+        .map_err(|e| format!("cannot create backup dir {}: {e}", dir.display()))?;
+    Ok(dir)
+}
+
+// --- undo.reg writing (UTF-16LE, regedit format) ---
+
+fn hkcu_reg_path(path: &str) -> String {
+    format!("HKEY_CURRENT_USER\\{path}")
+}
+
+fn escape_reg_string(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+fn needs_hex_string(s: &str) -> bool {
+    s.chars().any(|c| c.is_control())
+}
+
+fn utf16_bytes_with_nul(s: &str) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    for unit in s.encode_utf16() {
+        bytes.extend_from_slice(&unit.to_le_bytes());
+    }
+    bytes.extend_from_slice(&[0, 0]);
+    bytes
+}
+
+fn hex_pairs(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(",")
+}
+
+fn raw_hex_to_bytes(hex: &str) -> Vec<u8> {
+    let h = hex.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i + 1 < h.len() {
+        let hi = (h[i] as char).to_digit(16).unwrap_or(0) as u8;
+        let lo = (h[i + 1] as char).to_digit(16).unwrap_or(0) as u8;
+        out.push((hi << 4) | lo);
+        i += 2;
+    }
+    out
+}
+
+/// Build one `"name"=...` (or `@=...`) .reg line that restores value `v`.
+fn reg_restore_line(v: &ValueSnapshot) -> String {
+    let lhs = if v.name.is_empty() {
+        "@".to_string()
+    } else {
+        format!("\"{}\"", escape_reg_string(&v.name))
+    };
+    match v.reg_type.as_str() {
+        "REG_SZ" if !needs_hex_string(&v.data) => format!("{lhs}=\"{}\"", escape_reg_string(&v.data)),
+        "REG_EXPAND_SZ" | "REG_SZ" => format!("{lhs}=hex(2):{}", hex_pairs(&utf16_bytes_with_nul(&v.data))),
+        "REG_DWORD" => {
+            let n = v.data.parse::<u32>().unwrap_or(0);
+            format!("{lhs}=dword:{n:08x}")
+        }
+        _ => format!("{lhs}=hex:{}", hex_pairs(&raw_hex_to_bytes(&v.raw_hex))),
+    }
+}
+
+fn write_undo_reg(dir: &Path, sections: &[(String, Vec<String>)]) -> Result<(), String> {
+    let mut text = String::from("Windows Registry Editor Version 5.00\r\n\r\n");
+    for (section, lines) in sections {
+        text.push_str(&format!("[{section}]\r\n"));
+        for line in lines {
+            text.push_str(line);
+            text.push_str("\r\n");
+        }
+        text.push_str("\r\n");
+    }
+    let mut bytes = vec![0xFF_u8, 0xFE_u8]; // UTF-16LE BOM
+    for unit in text.encode_utf16() {
+        bytes.extend_from_slice(&unit.to_le_bytes());
+    }
+    fs::write(dir.join("undo.reg"), bytes).map_err(|e| format!("cannot write undo.reg: {e}"))
+}
+
+/// Write snapshot.json + undo.reg to `dir`. Both must succeed BEFORE the
+/// caller mutates the registry.
+fn write_backup_files(
+    dir: &Path,
+    action: &str,
+    entry_id: &str,
+    keys: Vec<KeySnapshot>,
+    how_to_restore: &str,
+    undo_sections: &[(String, Vec<String>)],
+) -> Result<(), String> {
+    let file = BackupFile {
+        created_utc: utc_now_string(),
+        action: action.to_string(),
+        entry_id: entry_id.to_string(),
+        keys,
+        how_to_restore: how_to_restore.to_string(),
+    };
+    let json = serde_json::to_string_pretty(&file)
+        .map_err(|e| format!("cannot serialize backup: {e}"))?;
+    fs::write(dir.join("snapshot.json"), json)
+        .map_err(|e| format!("cannot write snapshot.json: {e}"))?;
+    write_undo_reg(dir, undo_sections)?;
+    info!(target: "backup", "backup written to {} (action={action}, entry={entry_id}, {} top-level keys)", dir.display(), file.keys.len());
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Scan
+// ---------------------------------------------------------------------------
+
+struct HandlerAcc {
+    label: String,
+    scopes: BTreeSet<String>,
+    user: bool,
+    machine: bool,
+}
+
+fn source_of_handler_key(scope: &str, label: &str) -> (bool, bool) {
+    let user_path = format!("{USER_CLASSES}\\{scope}\\shellex\\ContextMenuHandlers\\{label}");
+    let machine_path = format!("{MACHINE_CLASSES}\\{scope}\\shellex\\ContextMenuHandlers\\{label}");
+    (
+        open_read(HKEY_CURRENT_USER, &user_path).is_some(),
+        open_read(HKEY_LOCAL_MACHINE, &machine_path).is_some(),
+    )
+}
+
+fn clsid_display_name(
+    hkcr: &RegKey,
+    clsid: &str,
+    fallback_label: &str,
+    approved: &BTreeMap<String, String>,
+) -> String {
+    hkcr.open_subkey(format!("CLSID\\{clsid}"))
+        .ok()
+        .and_then(|k| default_value(&k))
+        .or_else(|| approved.get(clsid).cloned())
+        .unwrap_or_else(|| fallback_label.to_string())
+}
+
+fn clsid_dll(hkcr: &RegKey, clsid: &str) -> Option<String> {
+    hkcr.open_subkey(format!("CLSID\\{clsid}\\InprocServer32"))
+        .ok()
+        .and_then(|k| default_value(&k))
+}
+
+fn scope_rank(entry: &Entry) -> usize {
+    entry
+        .scopes
+        .iter()
+        .map(|s| SCOPES.iter().position(|d| d.label == *s).unwrap_or(99))
+        .min()
+        .unwrap_or(99)
+}
+
+fn kind_rank(entry: &Entry) -> u8 {
+    match entry.state.as_str() {
+        "broken" => 2,
+        _ if entry.kind == "handler" => 0,
+        _ => 1,
+    }
+}
+
+/// Read-only scan of everything that injects itself into right-click menus.
+pub fn scan() -> Result<ScanResult, String> {
+    let hkcr = RegKey::predef(HKEY_CLASSES_ROOT);
+    let approved: BTreeMap<String, String> = open_read(HKEY_LOCAL_MACHINE, APPROVED_PATH)
+        .map(|k| {
+            k.enum_values()
+                .flatten()
+                .map(|(n, v)| {
+                    let description = describe_value(&n, &v).data;
+                    (n, description)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let blocked_user: BTreeSet<String> = open_read(HKEY_CURRENT_USER, BLOCKED_USER_PATH)
+        .map(|k| k.enum_values().flatten().map(|(n, _)| n).collect())
+        .unwrap_or_default();
+    let blocked_machine: BTreeSet<String> = open_read(HKEY_LOCAL_MACHINE, BLOCKED_MACHINE_PATH)
+        .map(|k| k.enum_values().flatten().map(|(n, _)| n).collect())
+        .unwrap_or_default();
+
+    let mut warnings: Vec<String> = Vec::new();
+    let mut entries: Vec<Entry> = Vec::new();
+    let mut handlers: BTreeMap<String, HandlerAcc> = BTreeMap::new();
+
+    for scope in SCOPES {
+        // --- shell-extension DLL handlers -------------------------------
+        let handlers_path = format!("{}\\shellex\\ContextMenuHandlers", scope.key);
+        if let Ok(key) = hkcr.open_subkey(&handlers_path) {
+            for item in key.enum_keys() {
+                let label = match item {
+                    Ok(l) => l,
+                    Err(e) => {
+                        warnings.push(format!("{handlers_path}: {e}"));
+                        continue;
+                    }
+                };
+                let sub = match key.open_subkey(&label) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        warnings.push(format!("{handlers_path}\\{label}: {e}"));
+                        continue;
+                    }
+                };
+                let Some(clsid) = default_value(&sub) else {
+                    // Key without a CLSID cannot be blocked via the Blocked
+                    // list — report it so the user at least sees it.
+                    let (user, machine) = source_of_handler_key(scope.key, &label);
+                    entries.push(Entry {
+                        id: format!("x|{}|{}", scope.key, label),
+                        kind: "handler".into(),
+                        name: label.clone(),
+                        scopes: vec![scope.label.to_string()],
+                        clsid: None,
+                        dll: None,
+                        command: None,
+                        source: match (user, machine) {
+                            (true, true) => "Machine+User",
+                            (true, false) => "User",
+                            (false, true) => "Machine",
+                            _ => "Unknown",
+                        }
+                        .into(),
+                        state: "broken".into(),
+                        note: Some("Registry key has no CLSID — it cannot be hidden from here.".into()),
+                    });
+                    continue;
+                };
+                let acc = handlers.entry(clsid.clone()).or_insert_with(|| HandlerAcc {
+                    label: label.clone(),
+                    scopes: BTreeSet::new(),
+                    user: false,
+                    machine: false,
+                });
+                acc.scopes.insert(scope.label.to_string());
+                let (user, machine) = source_of_handler_key(scope.key, &label);
+                acc.user |= user;
+                acc.machine |= machine;
+            }
+        }
+
+        // --- classic (static) menu items ---------------------------------
+        let verbs_path = format!("{}\\shell", scope.key);
+        if let Ok(key) = hkcr.open_subkey(&verbs_path) {
+            for item in key.enum_keys() {
+                let verb = match item {
+                    Ok(v) => v,
+                    Err(e) => {
+                        warnings.push(format!("{verbs_path}: {e}"));
+                        continue;
+                    }
+                };
+                let vk = match key.open_subkey(&verb) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        warnings.push(format!("{verbs_path}\\{verb}: {e}"));
+                        continue;
+                    }
+                };
+                let name = value_string(&vk, "MUIVerb")
+                    .or_else(|| default_value(&vk))
+                    .unwrap_or_else(|| verb.clone());
+                let command = vk.open_subkey("command").ok().and_then(|c| default_value(&c));
+                let is_submenu = has_value(&vk, "SubCommands");
+
+                let machine_key = open_read(
+                    HKEY_LOCAL_MACHINE,
+                    &format!("{MACHINE_CLASSES}\\{}\\shell\\{}", scope.key, verb),
+                );
+                let overlay_key = open_read(
+                    HKEY_CURRENT_USER,
+                    &format!("{USER_CLASSES}\\{}\\shell\\{}", scope.key, verb),
+                );
+                let machine_disabled = machine_key
+                    .as_ref()
+                    .map(|k| has_value(k, "LegacyDisable") || has_value(k, "Hidden"))
+                    .unwrap_or(false);
+                let overlay_disabled = overlay_key
+                    .as_ref()
+                    .map(|k| has_value(k, "LegacyDisable"))
+                    .unwrap_or(false);
+
+                let state = if machine_disabled {
+                    "off_machine"
+                } else if overlay_disabled {
+                    "off_user"
+                } else if command.is_none() && !is_submenu {
+                    "broken"
+                } else {
+                    "on"
+                };
+                let source = if machine_key.is_some() { "Machine" } else { "User" };
+                let note = if is_submenu && command.is_none() {
+                    Some("Cascading submenu (its sub-items live under SubCommands).".to_string())
+                } else {
+                    None
+                };
+                entries.push(Entry {
+                    id: format!("v|{}|{}", scope.key, verb),
+                    kind: "verb".into(),
+                    name,
+                    scopes: vec![scope.label.to_string()],
+                    clsid: None,
+                    dll: None,
+                    command,
+                    source: source.into(),
+                    state: state.into(),
+                    note,
+                });
+            }
+        }
+    }
+
+    // Fold per-scope handler occurrences into one entry per CLSID.
+    for (clsid, acc) in handlers {
+        let state = if blocked_machine.contains(&clsid) {
+            "off_machine"
+        } else if blocked_user.contains(&clsid) {
+            "off_user"
+        } else {
+            "on"
+        };
+        let source = match (acc.user, acc.machine) {
+            (true, true) => "Machine+User",
+            (true, false) => "User",
+            (false, true) => "Machine",
+            (false, false) => "Unknown",
+        };
+        entries.push(Entry {
+            id: format!("h|{clsid}"),
+            kind: "handler".into(),
+            name: clsid_display_name(&hkcr, &clsid, &acc.label, &approved),
+            scopes: acc.scopes.into_iter().collect(),
+            clsid: Some(clsid.clone()),
+            dll: clsid_dll(&hkcr, &clsid),
+            command: None,
+            source: source.into(),
+            state: state.into(),
+            note: None,
+        });
+    }
+
+    entries.sort_by(|a, b| {
+        scope_rank(a)
+            .cmp(&scope_rank(b))
+            .then_with(|| kind_rank(a).cmp(&kind_rank(b)))
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+    });
+
+    if !warnings.is_empty() {
+        warn!(target: "registry", "scan produced {} warnings: {}", warnings.len(), warnings.join(" | "));
+    }
+    Ok(ScanResult {
+        entries,
+        warnings,
+        blocked_user_count: blocked_user.len(),
+        blocked_machine_count: blocked_machine.len(),
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Toggle (hide / restore)
+// ---------------------------------------------------------------------------
+
+/// Hide or restore one entry. `id` shapes:
+/// * `h|{clsid}` — shell-extension handler
+/// * `v|<scope>|<verb>` — classic menu item
+pub fn toggle(id: &str, enable: bool, backups_root: &Path) -> Result<ToggleResult, String> {
+    let mut parts = id.splitn(3, '|');
+    let kind = parts.next().unwrap_or("");
+    match kind {
+        "h" => {
+            let clsid = parts.next().ok_or("malformed handler id")?;
+            toggle_handler(clsid, enable, backups_root)
+        }
+        "v" => {
+            let scope = parts.next().ok_or("malformed menu-item id")?;
+            let verb = parts.next().ok_or("malformed menu-item id")?;
+            toggle_verb(scope, verb, enable, backups_root)
+        }
+        _ => Err("This entry has no CLSID and cannot be hidden safely.".into()),
+    }
+}
+
+fn is_machine_blocked(clsid: &str) -> bool {
+    open_read(HKEY_LOCAL_MACHINE, BLOCKED_MACHINE_PATH)
+        .map(|k| k.get_raw_value(clsid).is_ok())
+        .unwrap_or(false)
+}
+
+fn toggle_handler(clsid: &str, enable: bool, backups_root: &Path) -> Result<ToggleResult, String> {
+    let clsid = clsid.trim();
+    let machine_blocked = is_machine_blocked(clsid);
+    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+    let blocked_key = match hkcu.open_subkey_with_flags(BLOCKED_USER_PATH, KEY_READ | KEY_SET_VALUE) {
+        Ok(k) => Some(k),
+        Err(e) => {
+            warn!(target: "registry", "user Blocked key not openable (may not exist yet): {e}");
+            None
+        }
+    };
+    let user_blocked = blocked_key
+        .as_ref()
+        .map(|k| k.get_raw_value(clsid).is_ok())
+        .unwrap_or(false);
+
+    if enable {
+        if machine_blocked {
+            let msg = "This entry is blocked machine-wide; removing that block needs admin rights.";
+            error!(target: "registry", "restore {clsid}: {msg}");
+            return Err(msg.into());
+        }
+        if !user_blocked {
+            let msg = "This entry is not hidden — nothing to restore.";
+            error!(target: "registry", "restore {clsid}: {msg}");
+            return Err(msg.into());
+        }
+        let key = blocked_key.expect("checked user_blocked above");
+        let dir = new_backup_dir(backups_root, "restore-handler")?;
+        let snap = snapshot_tree(HKEY_CURRENT_USER, BLOCKED_USER_PATH);
+        let original = key
+            .get_raw_value(clsid)
+            .map_err(|e| format!("cannot read existing block for {clsid}: {e}"))?;
+        let undo_line = reg_restore_line(&describe_value(clsid, &original));
+        write_backup_files(
+            &dir,
+            "restore-handler",
+            &format!("h|{clsid}"),
+            vec![snap],
+            "Import undo.reg into regedit to put this block back.",
+            &[(hkcu_reg_path(BLOCKED_USER_PATH), vec![undo_line])],
+        )?;
+        key.delete_value(clsid)
+            .map_err(|e| format!("failed to unblock {clsid}: {e}"))?;
+        info!(target: "registry", "restored handler {clsid} (removed from HKCU Blocked)");
+        Ok(ToggleResult {
+            message: format!("Restored “{}” to the right-click menu. Restart Explorer to apply everywhere.", clsid),
+            backup_dir: dir.display().to_string(),
+        })
+    } else {
+        if user_blocked || machine_blocked {
+            let msg = "This entry is already hidden.";
+            error!(target: "registry", "hide {clsid}: {msg}");
+            return Err(msg.into());
+        }
+        let dir = new_backup_dir(backups_root, "hide-handler")?;
+        let snap = snapshot_tree(HKEY_CURRENT_USER, BLOCKED_USER_PATH);
+        let undo = if snap.existed {
+            (
+                hkcu_reg_path(BLOCKED_USER_PATH),
+                vec![format!("\"{}\"=-", escape_reg_string(clsid))],
+            )
+        } else {
+            // The whole Blocked key is about to be created by us — undo by
+            // deleting it entirely.
+            (format!("[-{}]", hkcu_reg_path(BLOCKED_USER_PATH)), vec![])
+        };
+        write_backup_files(
+            &dir,
+            "hide-handler",
+            &format!("h|{clsid}"),
+            vec![snap],
+            "Import undo.reg into regedit to undo this change.",
+            &[undo],
+        )?;
+        let key = match blocked_key {
+            Some(k) => k,
+            None => hkcu
+                .create_subkey(BLOCKED_USER_PATH)
+                .map_err(|e| format!("cannot create Blocked key: {e}"))?
+                .0,
+        };
+        key.set_value(clsid, &"")
+            .map_err(|e| format!("failed to write block for {clsid}: {e}"))?;
+        info!(target: "registry", "hid handler {clsid} (added to HKCU Blocked)");
+        Ok(ToggleResult {
+            message: format!("Hidden “{}” from every right-click menu. Restart Explorer to apply everywhere.", clsid),
+            backup_dir: dir.display().to_string(),
+        })
+    }
+}
+
+fn toggle_verb(scope: &str, verb: &str, enable: bool, backups_root: &Path) -> Result<ToggleResult, String> {
+    // Validate inputs — we are about to build a registry path out of them.
+    if !SCOPES.iter().any(|s| s.key == scope) {
+        return Err(format!("unknown scope: {scope}"));
+    }
+    if verb.is_empty() || verb.len() > 200 || verb.contains('\\') || verb.contains('\0') || verb.starts_with('.') {
+        return Err("invalid menu-item name".into());
+    }
+    let overlay_path = format!("{USER_CLASSES}\\{scope}\\shell\\{verb}");
+    let machine_path = format!("{MACHINE_CLASSES}\\{scope}\\shell\\{verb}");
+    let machine_disabled = open_read(HKEY_LOCAL_MACHINE, &machine_path)
+        .map(|k| has_value(&k, "LegacyDisable") || has_value(&k, "Hidden"))
+        .unwrap_or(false);
+    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+    let existing = hkcu.open_subkey(&overlay_path).ok();
+    let overlay_disabled = existing
+        .as_ref()
+        .map(|k| has_value(k, "LegacyDisable"))
+        .unwrap_or(false);
+
+    if enable {
+        if machine_disabled {
+            let msg = "This item is hidden at machine level; unhiding it needs admin rights.";
+            error!(target: "registry", "restore {overlay_path}: {msg}");
+            return Err(msg.into());
+        }
+        if !overlay_disabled {
+            let msg = "This item is not hidden — nothing to restore.";
+            error!(target: "registry", "restore {overlay_path}: {msg}");
+            return Err(msg.into());
+        }
+        let key = hkcu
+            .open_subkey_with_flags(&overlay_path, KEY_READ | KEY_SET_VALUE)
+            .map_err(|e| format!("cannot open {overlay_path}: {e}"))?;
+        let dir = new_backup_dir(backups_root, "restore-menuitem")?;
+        let snap = snapshot_tree(HKEY_CURRENT_USER, &overlay_path);
+        let original = key.get_raw_value("LegacyDisable").ok();
+        let undo_line = original
+            .as_ref()
+            .map(|v| reg_restore_line(&describe_value("LegacyDisable", v)))
+            .unwrap_or_else(|| "\"LegacyDisable\"=\"\"".to_string());
+        write_backup_files(
+            &dir,
+            "restore-menuitem",
+            &format!("v|{scope}|{verb}"),
+            vec![snap],
+            "Import undo.reg into regedit to hide this item again.",
+            &[(hkcu_reg_path(&overlay_path), vec![undo_line])],
+        )?;
+        key.delete_value("LegacyDisable")
+            .map_err(|e| format!("failed to remove LegacyDisable from {overlay_path}: {e}"))?;
+        info!(target: "registry", "restored menu item {overlay_path}");
+        Ok(ToggleResult {
+            message: format!("Restored “{verb}” to the right-click menu. Restart Explorer to apply everywhere."),
+            backup_dir: dir.display().to_string(),
+        })
+    } else {
+        if machine_disabled {
+            let msg = "Already hidden (machine-level).";
+            error!(target: "registry", "hide {overlay_path}: {msg}");
+            return Err(msg.into());
+        }
+        if overlay_disabled {
+            let msg = "Already hidden.";
+            error!(target: "registry", "hide {overlay_path}: {msg}");
+            return Err(msg.into());
+        }
+        let dir = new_backup_dir(backups_root, "hide-menuitem")?;
+        let snap = snapshot_tree(HKEY_CURRENT_USER, &overlay_path);
+        let undo = if snap.existed {
+            // Key already exists with user data — we only ADD one value, so
+            // undoing means deleting exactly that value.
+            (
+                hkcu_reg_path(&overlay_path),
+                vec!["\"LegacyDisable\"=-".to_string()],
+            )
+        } else {
+            // We are creating the whole key — undo by deleting it.
+            (format!("[-{}]", hkcu_reg_path(&overlay_path)), vec![])
+        };
+        write_backup_files(
+            &dir,
+            "hide-menuitem",
+            &format!("v|{scope}|{verb}"),
+            vec![snap],
+            "Import undo.reg into regedit to undo this change.",
+            &[undo],
+        )?;
+        let (key, _) = hkcu
+            .create_subkey(&overlay_path)
+            .map_err(|e| format!("cannot create {overlay_path}: {e}"))?;
+        key.set_value("LegacyDisable", &"")
+            .map_err(|e| format!("cannot write LegacyDisable under {overlay_path}: {e}"))?;
+        info!(target: "registry", "hid menu item {overlay_path}");
+        Ok(ToggleResult {
+            message: format!("Hidden “{verb}” from the right-click menu. Restart Explorer to apply everywhere."),
+            backup_dir: dir.display().to_string(),
+        })
+    }
+}
