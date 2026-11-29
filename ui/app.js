@@ -428,7 +428,8 @@
         sw.addEventListener('click', async (ev) => {
           ev.stopPropagation();
           sw.disabled = true;
-          const ok = await runToggle(item.entryId, item.name, !item.hidden, sw);
+          // Hidden item + click = restore (enable=true). Visible item + click = hide (enable=false).
+          const ok = await runToggle(item.entryId, item.name, item.hidden, sw);
           if (ok) {
             await refresh();
             await loadPreview();
