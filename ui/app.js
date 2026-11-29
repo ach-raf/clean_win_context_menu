@@ -39,12 +39,59 @@
     verb: { short: 'Menu command', detail: 'Menu command — a plain shortcut that runs a program.' },
   };
 
+  // What the backend's verdict means for a normal user. `tag` is the full
+  // wording for the main list, `short` the compact one for the menu preview.
+  const VERDICT = {
+    keep: {
+      tag: 'Windows · keep this',
+      short: 'keep this',
+      detail: 'Not recommended. This is a Windows feature you would miss right away. Hiding it breaks nothing and can be undone, but the feature is gone until you switch it back on.',
+    },
+    optional: {
+      tag: 'Windows · safe to hide',
+      short: 'safe to hide',
+      detail: 'Yes. It’s an optional Windows feature — you only lose this command.',
+    },
+    app: {
+      tag: 'App · safe to hide',
+      short: 'app · safe to hide',
+      detail: 'Yes. It’s only a shortcut added by a program — the program itself keeps working.',
+    },
+    internal: {
+      tag: 'Windows internal · never in menus',
+      short: 'never in menus',
+      detail: 'Nothing to decide. Windows keeps this for its own use and never shows it in a menu.',
+    },
+    broken: {
+      tag: 'Broken · does nothing',
+      short: 'does nothing',
+      detail: 'Nothing to decide. This entry can’t work as it is.',
+    },
+    unknown: {
+      tag: 'Unidentified · hide at your own risk',
+      short: 'unidentified',
+      detail: 'We couldn’t tell what this is. Hiding it is reversible, but untested.',
+    },
+  };
+  const verdictOf = (item) => VERDICT[item.verdict] || VERDICT.unknown;
+  // Verdict classes are prefixed so they can never collide with layout classes.
+  const tagFor = (item, short) => el('span', 'tag v-' + (VERDICT[item.verdict] ? item.verdict : 'unknown'), verdictOf(item)[short ? 'short' : 'tag']);
+
   const el = (tag, cls, text) => {
     const node = document.createElement(tag);
     if (cls) node.className = cls;
     if (text !== undefined && text !== null) node.textContent = text;
     return node;
   };
+
+  // iOS-style switch. `on` = the item is currently on the menu.
+  function makeSwitch(on, label) {
+    const sw = el('button', 'switch');
+    sw.setAttribute('role', 'switch');
+    sw.setAttribute('aria-checked', on ? 'true' : 'false');
+    sw.setAttribute('aria-label', label);
+    return sw;
+  }
 
   // ---------- data ----------
 
@@ -62,6 +109,9 @@
 
   const isHidden = (e) => e.state === 'off_user' || e.state === 'off_machine';
   const canToggle = (e) => !state.busy && (e.state === 'on' || e.state === 'off_user');
+  // Internal entries are not menu items, so a switch would change nothing —
+  // except on one the user hid earlier, which must stay restorable.
+  const hasSwitch = (e) => e.verdict !== 'internal' || e.state === 'off_user';
 
   function inCategory(e, cat) {
     if (cat === 'all') return true;
@@ -77,7 +127,7 @@
         (state.status === 'on' && e.state === 'on') ||
         (state.status === 'off' && isHidden(e))) &&
       (!state.q ||
-        [e.name, e.app, e.clsid, e.dll, e.command, (e.scopes || []).join(' ')]
+        [e.name, e.what, e.app, e.clsid, e.dll, e.command, (e.scopes || []).join(' ')]
           .filter(Boolean).join(' ').toLowerCase().includes(state.q))
     );
   }
@@ -234,42 +284,36 @@
     const main = el('div', 'rowmain');
     main.append(el('div', 'rname', e.name || '(unnamed)'));
 
-    const kindLabel = (KIND[e.kind] || KIND.verb).short;
-    const subParts = [kindLabel];
-    if (e.app) subParts.push(e.app);
-    if (e.state === 'off_machine') subParts.push('needs administrator');
     const sub = el('div', 'rsub');
-    if (e.state === 'off_machine') {
-      const idx = subParts.indexOf('needs administrator');
-      sub.append(document.createTextNode(subParts.slice(0, idx).join(' · ') + (idx > 0 ? ' · ' : '')));
+    sub.append(tagFor(e));
+    sub.append(el('span', 'what', e.what));
+    // Windows switches its own plumbing off — that is not a permissions problem.
+    if (e.state === 'off_machine' && e.verdict !== 'internal') {
       sub.append(el('span', 'admin', 'needs administrator'));
-    } else {
-      sub.textContent = subParts.join(' · ');
     }
     main.append(sub);
     line.append(main);
 
-    const sw = el('button', 'switch');
-    sw.setAttribute('role', 'switch');
-    const on = e.state === 'on';
-    sw.setAttribute('aria-checked', on ? 'true' : 'false');
-    sw.setAttribute('aria-label', `${on ? 'Hide' : 'Restore'} ${e.name} ${on ? 'from' : 'on'} the menu`);
-    const toggleable = canToggle(e);
-    sw.disabled = !toggleable;
-    if (!toggleable) {
-      const why = e.state === 'off_machine'
-        ? 'Hidden system-wide with admin rights — this app can’t change it.'
-        : e.state === 'broken'
-          ? 'This entry is malformed in the registry and can’t be changed safely.'
-          : 'Working…';
-      sw.title = why;
-      line.title = why;
+    if (hasSwitch(e)) {
+      const on = e.state === 'on';
+      const sw = makeSwitch(on, `${on ? 'Hide' : 'Restore'} ${e.name} ${on ? 'from' : 'on'} the menu`);
+      const toggleable = canToggle(e);
+      sw.disabled = !toggleable;
+      if (!toggleable) {
+        const why = e.state === 'off_machine'
+          ? 'Hidden system-wide with admin rights — this app can’t change it.'
+          : e.verdict === 'broken'
+            ? 'This entry can’t work, so there is nothing to switch.'
+            : 'Working…';
+        sw.title = why;
+        line.title = why;
+      }
+      sw.addEventListener('click', (ev) => {
+        ev.stopPropagation();
+        doToggle(e, on ? false : true, sw);
+      });
+      line.append(sw);
     }
-    sw.addEventListener('click', (ev) => {
-      ev.stopPropagation();
-      doToggle(e, on ? false : true, sw);
-    });
-    line.append(sw);
 
     const chev = el('button', 'chev' + (state.expanded.has(e.id) ? ' open' : ''), '▸');
     chev.setAttribute('aria-label', 'Details');
@@ -292,46 +336,50 @@
       return drow;
     };
 
+    detail.append(row('What it does', e.what, false));
+    detail.append(row('Safe to hide?', verdictOf(e).detail, false));
     detail.append(row('What it is', (KIND[e.kind] || KIND.verb).detail, false));
     if (e.command) detail.append(row('Runs', e.command));
+    if (e.app) detail.append(row('From', e.app));
     if (e.dll) detail.append(row('Library', e.dll));
     if (e.clsid) detail.append(row('CLSID', e.clsid));
-    if (e.label) detail.append(row('Registry name', e.label));
+    const registeredAs = e.registryName || e.label;
+    if (registeredAs && registeredAs !== e.name) detail.append(row('Registered as', registeredAs, false));
     detail.append(row('Registered', e.source, false));
     detail.append(row('Appears on', (e.scopes || []).join(', '), false));
-    if (e.state === 'off_machine') {
+    if (e.state === 'off_machine' && e.verdict !== 'internal') {
       detail.append(row('Note', 'Hidden machine-wide with admin rights. This app can show it but can’t change it.', false));
     }
-    if (e.note) detail.append(row('Note', e.note, false));
     return detail;
   }
 
   // ---------- actions ----------
 
-  /** Shared hide/restore core. Returns true on success. */
-  async function runToggle(id, displayName, enable, swEl) {
+  /** Shared hide/restore core. Returns true on success. `on` = the item should
+   *  end up on the menu (the main list and the preview pass it differently). */
+  async function runToggle(id, displayName, on, swEl) {
     if (state.busy) return false;
     state.busy = true;
     hideNotes();
-    if (swEl) swEl.setAttribute('aria-checked', enable ? 'true' : 'false');
+    if (swEl) swEl.setAttribute('aria-checked', on ? 'true' : 'false');
     try {
-      const result = await invoke('toggle_entry', { id, enable });
-      showNote(result.message, {
+      const result = await invoke('toggle_entry', { id, enable: on });
+      showNote(`${on ? 'Restored' : 'Hidden'} “${displayName}”. ${result.message}`, {
         action: { label: 'Restart Explorer', onClick: restartExplorer },
       });
       return true;
     } catch (err) {
-      if (swEl) swEl.setAttribute('aria-checked', enable ? 'false' : 'true');
-      showError(`Couldn't ${enable ? 'restore' : 'hide'} “${displayName}”: ${err}`);
+      if (swEl) swEl.setAttribute('aria-checked', on ? 'false' : 'true');
+      showError(`Couldn't ${on ? 'restore' : 'hide'} “${displayName}”: ${err}`);
       return false;
     } finally {
       state.busy = false;
     }
   }
 
-  async function doToggle(e, enable, swEl) {
+  async function doToggle(e, on, swEl) {
     if (!canToggle(e)) return;
-    await runToggle(e.id, e.name, enable, swEl);
+    await runToggle(e.id, e.name, on, swEl);
     await refresh();
   }
 
@@ -413,22 +461,24 @@
     }
     for (const item of state.preview.items) {
       const row = el('div', 'mi' + (item.hidden ? ' dim' : ''));
-      row.title = [item.origin && `From: ${item.origin}`, item.note]
-        .filter(Boolean).join('\n');
-      row.append(el('span', 'miname', item.name));
-      if (item.note && /submenu|Shift/i.test(item.note)) {
-        row.append(el('span', 'minote', item.note));
-      }
-      if (item.hidden) row.append(el('span', 'hiddentag', 'hidden'));
+      row.dataset.entryId = item.entryId || '';
+      row.title = `From: ${item.origin}`;
+
+      const main = el('div', 'mimain');
+      const top = el('div', 'mitop');
+      top.append(el('span', 'miname', item.name));
+      top.append(tagFor(item, true));
+      if (item.hidden && item.verdict !== 'internal') top.append(el('span', 'hiddentag', 'hidden'));
+      main.append(top);
+      main.append(el('div', 'miwhat', item.what));
+      row.append(main);
+
       if (item.entryId) {
-        const sw = el('button', 'switch');
-        sw.setAttribute('role', 'switch');
-        sw.setAttribute('aria-checked', item.hidden ? 'false' : 'true');
-        sw.setAttribute('aria-label', `${item.hidden ? 'Restore' : 'Hide'} ${item.name}`);
+        const sw = makeSwitch(!item.hidden, `${item.hidden ? 'Restore' : 'Hide'} ${item.name}`);
         sw.addEventListener('click', async (ev) => {
           ev.stopPropagation();
           sw.disabled = true;
-          // Hidden item + click = restore (enable=true). Visible item + click = hide (enable=false).
+          // Hidden item + click = restore (on=true). Visible item + click = hide (on=false).
           const ok = await runToggle(item.entryId, item.name, item.hidden, sw);
           if (ok) {
             await refresh();

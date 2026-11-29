@@ -415,16 +415,60 @@ body {
 }
 
 .rsub {
-  margin-top: 2px;
+  margin-top: 3px;
   font-size: 12px;
   color: var(--muted);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.rsub .what {
+  min-width: 0;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
 }
 
-.rsub .admin { color: var(--warn); }
-.rsub .broken { color: var(--faint); }
+.rsub .admin { color: var(--warn); flex: none; }
+
+/* verdict tag — is this Windows, an app, and should it stay? */
+
+.tag {
+  flex: none;
+  display: inline-block;
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 17px;
+  padding: 0 7px;
+  border-radius: 5px;
+  border: 1px solid transparent;
+  white-space: nowrap;
+  letter-spacing: 0.1px;
+}
+
+.tag.v-keep {
+  color: var(--blue);
+  background: rgba(90, 169, 230, 0.12);
+  border-color: rgba(90, 169, 230, 0.4);
+}
+
+.tag.v-optional,
+.tag.v-app {
+  color: var(--muted);
+  background: rgba(255, 255, 255, 0.05);
+  border-color: var(--hairline);
+}
+
+.tag.v-internal,
+.tag.v-broken { color: var(--faint); background: transparent; }
+
+.tag.v-unknown {
+  color: var(--warn);
+  background: rgba(245, 165, 36, 0.1);
+  border-color: rgba(245, 165, 36, 0.4);
+}
 
 /* iOS-style switch */
 
@@ -575,7 +619,17 @@ body {
 
 /* ---------- menu preview ---------- */
 
-.preview-modal { width: 600px; }
+.preview-modal {
+  width: 600px;
+  /* Column layout: the menu list takes whatever height is left under the
+     dialog's max-height, so the dialog itself never needs to scroll. */
+  display: flex;
+  flex-direction: column;
+}
+
+.preview-modal .modal-head,
+.preview-presets,
+.preview-note { flex: none; }
 
 #previewTitle { margin: 2px 0 0; font-size: 12.5px; }
 
@@ -618,7 +672,8 @@ body {
   border: 1px solid var(--hairline);
   border-radius: 10px;
   padding: 5px;
-  max-height: 46vh;
+  flex: 1 1 auto;
+  min-height: 120px;
   overflow-y: auto;
 }
 
@@ -637,8 +692,17 @@ body {
 
 .mi:hover { background: rgba(255, 255, 255, 0.05); }
 
+.mimain { flex: 1 1 auto; min-width: 0; }
+
+.mitop {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
 .mi .miname {
-  flex: 1 1 auto;
+  flex: 0 1 auto;
   min-width: 0;
   white-space: nowrap;
   overflow: hidden;
@@ -646,6 +710,17 @@ body {
 }
 
 .mi.dim .miname { color: var(--faint); text-decoration: line-through; text-decoration-color: rgba(255,255,255,0.25); }
+
+.mi.dim .tag { opacity: 0.7; }
+
+.mi .miwhat {
+  margin-top: 1px;
+  font-size: 11.5px;
+  color: var(--faint);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
 
 .mi .hiddentag {
   flex: none;
@@ -660,12 +735,6 @@ body {
 .mi .switch { width: 36px; height: 22px; border-radius: 11px; }
 .mi .switch::after { width: 18px; height: 18px; }
 .mi .switch[aria-checked="true"]::after { left: 16px; }
-
-.mi .minote {
-  flex: none;
-  font-size: 11px;
-  color: var(--faint);
-}
 
 .preview-note {
   padding: 12px 20px 18px;

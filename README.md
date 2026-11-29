@@ -20,6 +20,23 @@ Every entry is one of two kinds, across six scopes:
 Scopes covered: all file types (`*`), all filesystem objects, folders (any),
 folders on disk, folder background, drives.
 
+Every entry gets a plain name (ideally the words Explorer shows, like "Send to"
+or "Copy as path"), a one-line description of what it does, and a verdict:
+
+| Tag | Meaning |
+|---|---|
+| **Windows · keep this** | A Windows feature you would miss right away (Open with, Send to, Copy as path, New…). Hiding it stays possible and reversible. |
+| **Windows · safe to hide** / **App · safe to hide** | An optional Windows feature, or a program's shortcut — you only lose that command. |
+| **Windows internal · never in menus** | Plumbing Windows keeps for its own use (`ProgrammaticAccessOnly` verbs, Explorer's own commands). Nothing to decide. |
+| **Broken · does nothing** | A dead entry: it names no extension ID, or its module is missing from disk. |
+| **Unidentified · hide at your own risk** | Nothing identifiable was found. |
+
+Names and verdicts for Windows built-ins and common apps come from a curated
+catalogue (`src-tauri/src/catalog.rs`). Anything it doesn't know is described
+from the registry and from the file that implements it: the product named in
+its version resource, whether it lives in the Windows directory, and whether
+it still exists.
+
 ## How hiding works (both reversible, no admin)
 
 * **Extensions:** the entry's CLSID is added to
@@ -66,9 +83,18 @@ cargo tauri build
 
 Regenerate the icon: `python scripts/make_icon.py`.
 
+See exactly what the UI would show for every entry on this PC (read-only):
+
+```powershell
+cargo test dump_ -- --ignored --nocapture   # add $env:CMM_DUMP_DIR to also get JSON
+```
+
 ## Limitations / ideas
 
 * Per-extension classes (`.txt`, `.pdf`, …) are not scanned yet — only the six
   system-wide scopes above.
-* Handlers whose registry key has no CLSID can be seen but not hidden
-  (blocking works per-CLSID); they are marked "Broken entry".
+* A handler key that names no CLSID — neither in its default value nor as its
+  own key name — can be seen but not hidden (blocking works per-CLSID); it is
+  marked "Broken".
+* Outside the catalogue, "safe to hide" is a judgment from where the entry's
+  file lives, not from knowing what it does.

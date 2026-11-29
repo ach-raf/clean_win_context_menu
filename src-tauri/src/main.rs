@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 //! Context Menu Manager — see the project README.
 
+mod catalog;
 mod logging;
 mod registry;
 
@@ -68,7 +69,7 @@ fn toggle_entry(
     info!("toggle_entry: id={id} enable={enable}");
     let result = registry::toggle(&id, enable, &dirs.backups)?;
     info!(
-        "toggle_entry ok: {} (backup: {})",
+        "toggle_entry ok: id={id} enable={enable}: {} (backup: {})",
         result.message, result.backup_dir
     );
     Ok(result)

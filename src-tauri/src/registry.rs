@@ -18,7 +18,8 @@
 //! registry. The reverse action (hide <-> restore) uses only values this app
 //! created — it never deletes or overwrites foreign data without a snapshot.
 
-use log::{error, info, warn};
+use crate::catalog::{self, Verdict};
+use log::{debug, error, info, warn};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -27,6 +28,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use winreg::enums::*;
 use winreg::{RegKey, RegValue, HKEY};
 use windows_sys::Win32::Foundation::FreeLibrary;
+use windows_sys::Win32::Storage::FileSystem::{
+    GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW,
+};
 use windows_sys::Win32::System::LibraryLoader::{LoadLibraryExW, LOAD_LIBRARY_AS_DATAFILE};
 use windows_sys::Win32::UI::WindowsAndMessaging::LoadStringW;
 
@@ -91,7 +95,12 @@ pub struct Entry {
     pub source: String,
     /// "on" | "off_user" | "off_machine" | "broken"
     pub state: String,
-    pub note: Option<String>,
+    /// Whether a normal user should leave this entry alone.
+    pub verdict: Verdict,
+    /// One plain sentence on what the entry does.
+    pub what: String,
+    /// The name the registry gives it, when `name` is a friendlier one.
+    pub registry_name: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -181,20 +190,41 @@ fn strip_accelerator(s: &str) -> String {
     s.replace('&', "")
 }
 
+/// Expand a registered program path. Bare file names (`shell32.dll`,
+/// `cmd.exe`) are the ones Windows keeps in System32.
+fn system_path(raw: &str) -> String {
+    let raw = raw.trim().trim_matches('"');
+    if raw.contains('\\') {
+        return expand_env_vars(raw);
+    }
+    let sysroot = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+    expand_env_vars(&format!("{sysroot}\\System32\\{raw}"))
+}
+
+/// Does this full path sit inside the Windows directory?
+fn is_under_windows(full: &str) -> bool {
+    let root = std::env::var("SystemRoot").unwrap_or_default();
+    if root.is_empty() {
+        return false;
+    }
+    let root = format!("{}\\", root.trim_end_matches('\\')).to_ascii_lowercase();
+    full.to_ascii_lowercase().starts_with(&root)
+}
+
+/// Path of the DLL/EXE an indirect string (`@shell32.dll,-8506`) refers to.
+fn indirect_dll_path(raw: &str) -> Option<String> {
+    let (path_part, _) = raw.trim().strip_prefix('@')?.rsplit_once(',')?;
+    Some(system_path(path_part))
+}
+
 /// Resolve a Windows indirect string like `@C:\Windows\System32\shell32.dll,-8506`
 /// (or `@shell32.dll,-8506`) into its real text by reading the DLL's string
 /// table (`-8506` is the string-table ID).
 fn resolve_indirect_string(raw: &str) -> Option<String> {
     let rest = raw.trim().strip_prefix('@')?;
-    let (path_part, index_part) = rest.rsplit_once(',')?;
+    let (_, index_part) = rest.rsplit_once(',')?;
     let id: u32 = index_part.trim().trim_start_matches('-').parse().ok()?;
-    let mut path = path_part.trim().to_string();
-    if !path.contains('\\') {
-        // Bare DLL name — Windows keeps these in System32.
-        let sysroot = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
-        path = format!("{sysroot}\\System32\\{path}");
-    }
-    let path = expand_env_vars(&path);
+    let path = indirect_dll_path(raw)?;
     let resolved = load_string_from(&path, id)?.trim().to_string();
     if resolved.is_empty() {
         None
@@ -215,7 +245,12 @@ fn friendly_display_name(raw: Option<&String>, fallback: &str) -> String {
             return strip_accelerator(r);
         }
     }
-    fallback.to_string()
+    // A bare verb key ("open", "ZedPreview") — shown as a name, so capitalised.
+    let mut chars = fallback.trim().chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().chain(chars).collect(),
+        None => fallback.to_string(),
+    }
 }
 
 /// Pull the program path out of a command line (quoted or bare first token).
@@ -508,10 +543,40 @@ fn write_backup_files(
 // ---------------------------------------------------------------------------
 
 struct HandlerAcc {
-    label: String,
+    /// CLSID exactly as first seen — it is the entry id and the value name
+    /// the Blocked list uses.
+    clsid: String,
+    /// Handler key names this CLSID is registered under, across scopes.
+    labels: Vec<String>,
     scopes: BTreeSet<String>,
     user: bool,
     machine: bool,
+}
+
+fn handler_source(user: bool, machine: bool) -> &'static str {
+    match (user, machine) {
+        (true, true) => "Machine+User",
+        (true, false) => "User",
+        (false, true) => "Machine",
+        _ => "Unknown",
+    }
+}
+
+/// Describe the shell extension `clsid`, registered under `labels`.
+fn describe_registered_handler(
+    hkcr: &RegKey,
+    clsid: &str,
+    labels: &[String],
+    approved: &BTreeMap<String, String>,
+) -> (Description, Module) {
+    let module = inspect_module(hkcr, clsid);
+    let title = clsid_name(hkcr, clsid);
+    let approved_text = approved
+        .iter()
+        .find(|(id, _)| id.eq_ignore_ascii_case(clsid))
+        .map(|(_, text)| text.as_str());
+    let desc = describe_handler(Some(clsid), &module, title.as_deref(), labels, approved_text);
+    (desc, module)
 }
 
 fn source_of_handler_key(scope: &str, label: &str) -> (bool, bool) {
@@ -520,22 +585,6 @@ fn source_of_handler_key(scope: &str, label: &str) -> (bool, bool) {
     (
         open_read(HKEY_CURRENT_USER, &user_path).is_some(),
         open_read(HKEY_LOCAL_MACHINE, &machine_path).is_some(),
-    )
-}
-
-fn clsid_display_name(
-    hkcr: &RegKey,
-    clsid: &str,
-    fallback_label: &str,
-    approved: &BTreeMap<String, String>,
-) -> String {
-    handler_display_name(
-        hkcr.open_subkey(format!("CLSID\\{clsid}"))
-            .ok()
-            .and_then(|k| default_value(&k))
-            .as_deref(),
-        fallback_label,
-        approved.get(clsid).map(|s| s.as_str()),
     )
 }
 
@@ -584,33 +633,505 @@ fn clean_candidate(s: &str) -> String {
     out.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// Pick the most human name for a shell-extension handler from its
-/// candidates: CLSID default name, prettified registry label, Approved
-/// description. Honest fallback when everything is junk.
-fn handler_display_name(
-    clsid_default: Option<&str>,
-    label: &str,
-    approved: Option<&str>,
-) -> String {
-    let prettified = prettify_label(label);
-    for candidate in [
-        clsid_default.map(clean_candidate),
-        Some(clean_candidate(&prettified)),
-        approved.map(clean_candidate),
-    ] {
-        if let Some(c) = candidate {
-            if !looks_like_junk(&c) {
-                return c;
-            }
-        }
-    }
-    "Unknown app extension".to_string()
+fn clsid_name(hkcr: &RegKey, clsid: &str) -> Option<String> {
+    hkcr.open_subkey(format!("CLSID\\{clsid}"))
+        .ok()
+        .and_then(|k| default_value(&k))
 }
 
 fn clsid_dll(hkcr: &RegKey, clsid: &str) -> Option<String> {
     hkcr.open_subkey(format!("CLSID\\{clsid}\\InprocServer32"))
         .ok()
         .and_then(|k| default_value(&k))
+}
+
+// ---------------------------------------------------------------------------
+// What an entry is: ID resolution, implementing file, plain description
+// ---------------------------------------------------------------------------
+
+/// `{8-4-4-4-12 hex}` — the shape of every real CLSID.
+fn is_guid(s: &str) -> bool {
+    let b = s.trim().as_bytes();
+    b.len() == 38
+        && b[0] == b'{'
+        && b[37] == b'}'
+        && b[1..37].iter().enumerate().all(|(i, &c)| {
+            if matches!(i, 8 | 13 | 18 | 23) {
+                c == b'-'
+            } else {
+                c.is_ascii_hexdigit()
+            }
+        })
+}
+
+/// Which of a handler key's two name slots holds the CLSID. Windows records
+/// it in the default value or — when that is empty or merely descriptive
+/// ("Taskband Pin") — in the key's own name.
+fn choose_clsid(default: Option<&str>, label: &str) -> Option<String> {
+    default
+        .filter(|v| is_guid(v))
+        .map(str::to_string)
+        .or_else(|| is_guid(label).then(|| label.to_string()))
+}
+
+fn handler_clsid(key: &RegKey, label: &str) -> Option<String> {
+    choose_clsid(default_value(key).as_deref(), label)
+}
+
+// --- version resources -------------------------------------------------------
+
+/// Publisher details from a file's version resource (the "Details" tab of its
+/// Properties sheet). Read through version.dll — nothing from the file runs.
+#[derive(Clone, Default)]
+struct VersionInfo {
+    description: String,
+    product: String,
+    company: String,
+}
+
+fn wide_z(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// One `\StringFileInfo\<lang><codepage>\<field>` string of a version resource.
+fn version_string(data: &[u8], block: &str) -> Option<String> {
+    let mut ptr: *mut core::ffi::c_void = std::ptr::null_mut();
+    let mut len: u32 = 0;
+    // SAFETY: every pointer comes from a live buffer sized by the API itself.
+    let found = unsafe {
+        VerQueryValueW(data.as_ptr().cast(), wide_z(block).as_ptr(), &mut ptr, &mut len)
+    };
+    if found == 0 || ptr.is_null() {
+        return None;
+    }
+    // `len` counts UTF-16 units, terminator included.
+    let text = unsafe {
+        let units = std::slice::from_raw_parts(ptr as *const u16, len as usize);
+        String::from_utf16_lossy(units.split(|&u| u == 0).next().unwrap_or(&[]))
+    };
+    let text = text.trim().to_string();
+    (!text.is_empty()).then_some(text)
+}
+
+fn read_version_info(path: &Path) -> Option<VersionInfo> {
+    let wide = wide_z(&path.to_string_lossy());
+    // SAFETY: as above; `data` holds the `size` bytes the first call asked for.
+    let size = unsafe { GetFileVersionInfoSizeW(wide.as_ptr(), std::ptr::null_mut()) };
+    if size == 0 {
+        debug!(target: "registry", "{}: no version resource", path.display());
+        return None;
+    }
+    let mut data = vec![0u8; size as usize];
+    if unsafe { GetFileVersionInfoW(wide.as_ptr(), 0, size, data.as_mut_ptr().cast()) } == 0 {
+        debug!(target: "registry", "{}: cannot read version resource", path.display());
+        return None;
+    }
+    // Use the first language/codepage pair the file publishes its strings in.
+    let mut pair: *mut core::ffi::c_void = std::ptr::null_mut();
+    let mut pair_len: u32 = 0;
+    let has_pairs = unsafe {
+        VerQueryValueW(
+            data.as_ptr().cast(),
+            wide_z(r"\VarFileInfo\Translation").as_ptr(),
+            &mut pair,
+            &mut pair_len,
+        )
+    } != 0;
+    let block = if has_pairs && !pair.is_null() && pair_len >= 4 {
+        let lang = unsafe { std::slice::from_raw_parts(pair as *const u16, 2) };
+        format!(r"\StringFileInfo\{:04x}{:04x}\", lang[0], lang[1])
+    } else {
+        // Without a translation table a file virtually always carries US-English Unicode strings.
+        r"\StringFileInfo\040904b0\".to_string()
+    };
+    let field = |name: &str| version_string(&data, &format!("{block}{name}")).unwrap_or_default();
+    let info = VersionInfo {
+        description: field("FileDescription"),
+        product: field("ProductName"),
+        company: field("CompanyName"),
+    };
+    let empty = info.description.is_empty() && info.product.is_empty() && info.company.is_empty();
+    (!empty).then_some(info)
+}
+
+// --- the implementing file ---------------------------------------------------
+
+/// What could be established about the file implementing a shell extension.
+struct Module {
+    /// Full path of the implementing file, when the registry names one.
+    path: Option<String>,
+    /// The path is set but nothing is there — left over from an uninstalled app.
+    missing: bool,
+    /// The file ships with Windows: it lives under the Windows directory and
+    /// is published by Microsoft.
+    windows: bool,
+    version: Option<VersionInfo>,
+}
+
+impl Module {
+    fn unknown() -> Self {
+        Module { path: None, missing: false, windows: false, version: None }
+    }
+
+    /// Short name of what the file belongs to: the product it names in its
+    /// version resource, else the folder it was installed in.
+    fn brand(&self) -> Option<String> {
+        if let Some(product) = self.version.as_ref().map(|v| v.product.trim()).filter(|p| !p.is_empty()) {
+            return Some(product.to_string());
+        }
+        self.path
+            .as_deref()
+            .and_then(|p| Path::new(p).parent()?.file_name().map(|n| n.to_string_lossy().to_string()))
+    }
+
+    /// File name only ("shell32.dll").
+    fn file_name(&self) -> Option<String> {
+        self.path
+            .as_deref()
+            .and_then(|p| Path::new(p).file_name().map(|n| n.to_string_lossy().to_string()))
+    }
+}
+
+/// Minimal percent-decoding for a `file:///` URL (spaces arrive as `%20`).
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Some(b) = std::str::from_utf8(&bytes[i + 1..i + 3])
+                .ok()
+                .and_then(|hex| u8::from_str_radix(hex, 16).ok())
+            {
+                out.push(b);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).to_string()
+}
+
+/// `.NET` extensions register the runtime (`mscoree.dll`) rather than their
+/// own assembly; the assembly's real location is in `CodeBase`.
+fn dotnet_code_base(hkcr: &RegKey, clsid: &str) -> Option<String> {
+    let key = hkcr.open_subkey(format!("CLSID\\{clsid}\\InprocServer32")).ok()?;
+    let url = value_string(&key, "CodeBase")?;
+    let decoded = percent_decode(url.strip_prefix("file:///")?);
+    (!decoded.is_empty()).then(|| decoded.replace('/', "\\"))
+}
+
+fn inspect_module(hkcr: &RegKey, clsid: &str) -> Module {
+    let registered = match clsid_dll(hkcr, clsid) {
+        Some(dll) => dll,
+        None => return Module::unknown(),
+    };
+    let full = if registered.trim().eq_ignore_ascii_case("mscoree.dll") {
+        match dotnet_code_base(hkcr, clsid) {
+            Some(path) => path,
+            None => {
+                debug!(target: "registry", "{clsid}: .NET extension without a CodeBase location");
+                return Module::unknown();
+            }
+        }
+    } else {
+        system_path(&registered)
+    };
+    let missing = !Path::new(&full).is_file();
+    if missing {
+        info!(target: "registry", "{clsid}: implementing file not found on disk: {full}");
+    }
+    let version = if missing { None } else { read_version_info(Path::new(&full)) };
+    let by_microsoft = version
+        .as_ref()
+        .map(|v| v.company.to_ascii_lowercase().contains("microsoft"))
+        .unwrap_or(true);
+    Module {
+        windows: is_under_windows(&full) && by_microsoft,
+        path: Some(full),
+        missing,
+        version,
+    }
+}
+
+// --- naming -------------------------------------------------------------------
+
+/// Words that name no product. A title built only from these ("AccExt Class",
+/// "SimpleShlExt", "DesktopContext Class") tells a user nothing.
+const GENERIC_WORDS: &[&str] = &[
+    "extension", "context", "handler", "library", "dynamic", "desktop", "explorer", "property",
+    "service", "simple", "windows", "microsoft", "module", "class", "shell", "folder", "drive",
+    "file", "image", "link", "page", "verb", "sync", "shl", "ext", "img", "dll", "lib", "ui",
+    "menu",
+];
+
+/// Does a name carry a product or feature a user could recognise?
+fn is_meaningful(s: &str) -> bool {
+    let mut left = s.to_ascii_lowercase();
+    for word in GENERIC_WORDS {
+        left = left.replace(word, "");
+    }
+    left.chars().filter(|c| c.is_ascii_alphanumeric()).count() >= 4 && !looks_like_junk(s)
+}
+
+/// The CLSID's own title, when it says something a user could recognise.
+fn registry_handler_title(clsid_title: Option<&str>) -> Option<String> {
+    clsid_title.map(clean_candidate).filter(|c| is_meaningful(c))
+}
+
+/// Best display name the registry alone gives a handler whose CLSID title is
+/// unusable: the most informative of its handler key names and its Approved
+/// description.
+fn registry_handler_fallback(labels: &[String], approved: Option<&str>) -> Option<String> {
+    // Key names are identifiers ("Adobe.Acrobat.ContextMenu"); Approved text already reads.
+    let from_labels = labels.iter().map(|l| prettify_label(l)).filter(|c| is_meaningful(c));
+    let from_approved = approved.map(clean_candidate).into_iter().filter(|c| is_meaningful(c));
+    from_labels.chain(from_approved).max_by_key(|c| c.len())
+}
+
+// --- descriptions -------------------------------------------------------------
+
+/// Everything the UI says about one entry.
+struct Description {
+    /// Name shown in the list.
+    name: String,
+    /// The registry's own name, when `name` is a friendlier one.
+    registry_name: Option<String>,
+    /// One plain sentence on what the entry does.
+    what: String,
+    verdict: Verdict,
+}
+
+/// Name, sentence and verdict for an extension the catalogue doesn't know,
+/// going by the file that implements it.
+fn module_facts(module: &Module) -> (String, String, Verdict) {
+    let Some(path) = module.path.as_deref() else {
+        return (
+            "Unidentified extension".into(),
+            "No module is registered for this entry, so there is nothing to describe.".into(),
+            Verdict::Unknown,
+        );
+    };
+    let file = module.file_name().unwrap_or_default();
+    let brand = module.brand().unwrap_or_else(|| path.to_string());
+    if module.missing {
+        return (
+            brand.clone(),
+            format!("Left over from {brand}: its module ({file}) is missing, so this entry does nothing."),
+            Verdict::Broken,
+        );
+    }
+    let description = module.version.as_ref().map(|v| v.description.trim()).unwrap_or("");
+    if module.windows {
+        return (
+            format!("Windows · {file}"),
+            format!("Part of Windows ({file})."),
+            Verdict::Optional,
+        );
+    }
+    let what = if is_meaningful(description) && !description.eq_ignore_ascii_case(&brand) {
+        format!("Added by {brand}: {description}.")
+    } else {
+        format!("Added by {brand}.")
+    };
+    let name = if is_meaningful(description) { description.to_string() } else { brand };
+    (name, what, Verdict::App)
+}
+
+/// Name, meaning and verdict for a shell extension. `module` is what
+/// implements it; the other arguments are the names the registry offers.
+fn describe_handler(
+    clsid: Option<&str>,
+    module: &Module,
+    clsid_title: Option<&str>,
+    labels: &[String],
+    approved: Option<&str>,
+) -> Description {
+    let Some(clsid) = clsid else {
+        return Description {
+            name: "Unidentified extension".into(),
+            registry_name: None,
+            what: "This entry has no extension ID, so it cannot work — or be hidden from here.".into(),
+            verdict: Verdict::Broken,
+        };
+    };
+    let known = catalog::handler(clsid);
+    let registry_name = registry_handler_title(clsid_title);
+    let (fallback_name, fallback_what, fallback_verdict) = module_facts(module);
+    let name = known
+        .map(|k| k.title.to_string())
+        .or_else(|| registry_name.clone())
+        .or_else(|| registry_handler_fallback(labels, approved))
+        .unwrap_or(fallback_name);
+    let (mut what, mut verdict) =
+        known.map(|k| (k.what.to_string(), k.verdict)).unwrap_or((fallback_what, fallback_verdict));
+    if module.missing && known.is_some() {
+        // The catalogue knows the name, but with no module on disk the entry is dead all the same.
+        verdict = Verdict::Broken;
+        what.push_str(" Its module is missing from this PC, so this entry does nothing.");
+    }
+    Description {
+        registry_name: registry_name.filter(|r| *r != name),
+        what,
+        verdict,
+        name,
+    }
+}
+
+/// How a menu command is carried out. This decides whether Explorer can show
+/// it, whether it is healthy, and what hiding it means.
+struct VerbFacts {
+    command: Option<String>,
+    /// A submenu: its items live under another key.
+    submenu: bool,
+    /// File Explorer performs it itself; there is no program to launch.
+    explorer_handled: bool,
+    /// `ProgrammaticAccessOnly`: hidden from menus by design.
+    programmatic_only: bool,
+    /// Only appears while Shift is held.
+    extended: bool,
+    /// `Some(true)` for a Windows command, `Some(false)` for an installed
+    /// program's, `None` when it can't be told.
+    windows: Option<bool>,
+    /// Product behind an Explorer command implemented by an installed program.
+    brand: Option<String>,
+}
+
+impl VerbFacts {
+    /// Nothing says how to run it, so Explorer has nothing to show.
+    fn broken(&self) -> bool {
+        self.command.is_none() && !self.submenu && !self.explorer_handled && !self.programmatic_only
+    }
+
+    /// File name of the program it starts ("Code.exe").
+    fn exe_name(&self) -> Option<String> {
+        let program = program_from_command(self.command.as_deref()?)?;
+        Path::new(&program).file_name().map(|n| n.to_string_lossy().to_string())
+    }
+}
+
+/// Program behind an `Icon` value: a path, optionally followed by `,index`.
+fn icon_path(icon: &str) -> String {
+    match icon.rsplit_once(',') {
+        Some((path, index)) if index.trim().chars().all(|c| c.is_ascii_digit()) => path.trim().to_string(),
+        _ => icon.trim().to_string(),
+    }
+}
+
+/// Where a menu command comes from, judged by what it launches: `Some(true)`
+/// for a Windows command, `Some(false)` for an installed program's, `None`
+/// when it can't be told.
+fn verb_origin(
+    raw_name: Option<&str>,
+    command: Option<&str>,
+    vk: &RegKey,
+    handler_module: Option<&Module>,
+) -> Option<bool> {
+    if let Some(module) = handler_module {
+        return Some(module.windows);
+    }
+    // An indirect name ("@shell32.dll,-8506") points at the module owning the verb.
+    if let Some(dll) = raw_name.and_then(indirect_dll_path) {
+        return Some(is_under_windows(&dll));
+    }
+    // Else the program it launches, or the one whose icon it borrows.
+    let program = command
+        .and_then(program_from_command)
+        .or_else(|| value_string(vk, "Icon").and_then(|icon| program_from_command(&icon_path(&icon))))?;
+    let full = system_path(&program);
+    // A bare name only belongs to Windows if Windows actually ships it.
+    if !program.contains('\\') && !Path::new(&full).is_file() {
+        return Some(false);
+    }
+    Some(is_under_windows(&full))
+}
+
+fn verb_facts(hkcr: &RegKey, vk: &RegKey, raw_name: Option<&str>, command: Option<String>) -> VerbFacts {
+    let has = |value: &str| has_value(vk, value);
+    let command_handler = value_string(vk, "ExplorerCommandHandler").filter(|h| is_guid(h));
+    // An Explorer command runs code from its handler's module.
+    let handler_module = command_handler.as_deref().map(|h| inspect_module(hkcr, h));
+    VerbFacts {
+        windows: verb_origin(raw_name, command.as_deref(), vk, handler_module.as_ref()),
+        brand: handler_module.as_ref().and_then(|m| m.brand()),
+        command,
+        submenu: has("SubCommands") || has("ExtendedSubCommandsKey"),
+        explorer_handled: command_handler.is_some()
+            || ["ExplorerHost", "LaunchExplorerFlags", "DelegateExecute", "CommandStateHandler"]
+                .iter()
+                .any(|value| has(value)),
+        programmatic_only: has("ProgrammaticAccessOnly"),
+        extended: has("Extended"),
+    }
+}
+
+const INTERNAL_VERB: &str = "Used by Windows itself — it never appears in a right-click menu.";
+
+/// Name, meaning and verdict for a classic menu item. `registry_name` is the
+/// best name derived from the verb key alone.
+fn describe_verb(verb: &str, registry_name: &str, facts: &VerbFacts) -> Description {
+    // Unless the command is known to come from an installed program, a verb
+    // key named like a Windows one is the Windows one.
+    let known = if facts.windows == Some(false) { None } else { catalog::verb(verb) };
+    let name = known.map(|k| k.title.to_string()).unwrap_or_else(|| registry_name.to_string());
+    let (what, verdict) = if facts.programmatic_only {
+        (known.map(|k| k.what).unwrap_or(INTERNAL_VERB).to_string(), Verdict::Internal)
+    } else if verb.eq_ignore_ascii_case("open") {
+        (
+            "The double-click action for this item. Hiding it can stop double-click from opening it.".to_string(),
+            Verdict::Keep,
+        )
+    } else if let Some(k) = known {
+        (k.what.to_string(), k.verdict)
+    } else if facts.broken() {
+        (
+            "Incomplete entry: it names no command to run, so nothing happens when it is clicked.".to_string(),
+            Verdict::Broken,
+        )
+    } else {
+        generic_verb_facts(facts)
+    };
+    Description {
+        registry_name: (registry_name != name).then(|| registry_name.to_string()),
+        what,
+        verdict,
+        name,
+    }
+}
+
+/// Sentence and verdict for a menu command the catalogue doesn't know.
+fn generic_verb_facts(facts: &VerbFacts) -> (String, Verdict) {
+    let (mut what, verdict) = match facts.windows {
+        Some(true) => {
+            let what = if facts.submenu {
+                "A submenu built into Windows.".to_string()
+            } else if facts.command.is_none() {
+                "A command File Explorer carries out itself — there is no program to launch.".to_string()
+            } else {
+                format!("A command built into Windows: runs {}.", facts.exe_name().unwrap_or_default())
+            };
+            (what, Verdict::Optional)
+        }
+        Some(false) => {
+            let what = if let Some(exe) = facts.exe_name() {
+                format!("Shortcut that starts {exe}.")
+            } else if let Some(brand) = facts.brand.as_deref() {
+                format!("Menu added by {brand}.")
+            } else if facts.submenu {
+                "A submenu added by an installed program.".to_string()
+            } else {
+                "A command added by an installed program.".to_string()
+            };
+            (what, Verdict::App)
+        }
+        None => ("Couldn't tell what runs this command.".to_string(), Verdict::Unknown),
+    };
+    if facts.extended {
+        what.push_str(" Hold Shift while right-clicking to see it.");
+    }
+    (what, verdict)
 }
 
 fn scope_rank(entry: &Entry) -> usize {
@@ -675,38 +1196,40 @@ pub fn scan() -> Result<ScanResult, String> {
                         continue;
                     }
                 };
-                let Some(clsid) = default_value(&sub) else {
-                    // Key without a CLSID cannot be blocked via the Blocked
-                    // list — report it so the user at least sees it.
+                let Some(clsid) = handler_clsid(&sub, &label) else {
+                    // A key that names no CLSID points at nothing: it cannot
+                    // work, and the Blocked list cannot hide it.
                     let (user, machine) = source_of_handler_key(scope.key, &label);
+                    let desc =
+                        describe_handler(None, &Module::unknown(), None, std::slice::from_ref(&label), None);
                     entries.push(Entry {
                         id: format!("x|{}|{}", scope.key, label),
                         kind: "handler".into(),
-                        name: handler_display_name(None, &label, None),
+                        name: desc.name,
                         label: Some(label.clone()),
                         app: None,
                         scopes: vec![scope.label.to_string()],
                         clsid: None,
                         dll: None,
                         command: None,
-                        source: match (user, machine) {
-                            (true, true) => "Machine+User",
-                            (true, false) => "User",
-                            (false, true) => "Machine",
-                            _ => "Unknown",
-                        }
-                        .into(),
+                        source: handler_source(user, machine).into(),
                         state: "broken".into(),
-                        note: Some("Registry key has no CLSID — it cannot be hidden from here.".into()),
+                        verdict: desc.verdict,
+                        what: desc.what,
+                        registry_name: desc.registry_name,
                     });
                     continue;
                 };
-                let acc = handlers.entry(clsid.clone()).or_insert_with(|| HandlerAcc {
-                    label: label.clone(),
+                let acc = handlers.entry(clsid.to_ascii_lowercase()).or_insert_with(|| HandlerAcc {
+                    clsid: clsid.clone(),
+                    labels: Vec::new(),
                     scopes: BTreeSet::new(),
                     user: false,
                     machine: false,
                 });
+                if !acc.labels.contains(&label) {
+                    acc.labels.push(label.clone());
+                }
                 acc.scopes.insert(scope.label.to_string());
                 let (user, machine) = source_of_handler_key(scope.key, &label);
                 acc.user |= user;
@@ -738,7 +1261,7 @@ pub fn scan() -> Result<ScanResult, String> {
                     .map(|r| r.trim().starts_with('@'))
                     .unwrap_or(false);
                 let resolved_indirect = raw_name.as_deref().and_then(resolve_indirect_string);
-                let name = match resolved_indirect.as_deref() {
+                let registry_name = match resolved_indirect.as_deref() {
                     Some(resolved) => strip_accelerator(resolved),
                     None => friendly_display_name(raw_name.as_ref(), &verb),
                 };
@@ -746,10 +1269,12 @@ pub fn scan() -> Result<ScanResult, String> {
                     unresolved_names += 1;
                 }
                 let command = vk.open_subkey("command").ok().and_then(|c| default_value(&c));
-                let app = friendly_location(
-                    command.as_deref().and_then(program_from_command).as_deref(),
-                );
-                let is_submenu = has_value(&vk, "SubCommands");
+                let facts = verb_facts(&hkcr, &vk, raw_name.as_deref(), command.clone());
+                let app = facts
+                    .brand
+                    .clone()
+                    .or_else(|| friendly_location(command.as_deref().and_then(program_from_command).as_deref()));
+                let desc = describe_verb(&verb, &registry_name, &facts);
 
                 let machine_key = open_read(
                     HKEY_LOCAL_MACHINE,
@@ -772,21 +1297,16 @@ pub fn scan() -> Result<ScanResult, String> {
                     "off_machine"
                 } else if overlay_disabled {
                     "off_user"
-                } else if command.is_none() && !is_submenu {
+                } else if desc.verdict == Verdict::Broken {
                     "broken"
                 } else {
                     "on"
                 };
                 let source = if machine_key.is_some() { "Machine" } else { "User" };
-                let note = if is_submenu && command.is_none() {
-                    Some("Cascading submenu (its sub-items live under SubCommands).".to_string())
-                } else {
-                    None
-                };
                 entries.push(Entry {
                     id: format!("v|{}|{}", scope.key, verb),
                     kind: "verb".into(),
-                    name,
+                    name: desc.name,
                     label: None,
                     app,
                     scopes: vec![scope.label.to_string()],
@@ -795,42 +1315,40 @@ pub fn scan() -> Result<ScanResult, String> {
                     command,
                     source: source.into(),
                     state: state.into(),
-                    note,
+                    verdict: desc.verdict,
+                    what: desc.what,
+                    registry_name: desc.registry_name,
                 });
             }
         }
     }
 
     // Fold per-scope handler occurrences into one entry per CLSID.
-    for (clsid, acc) in handlers {
-        let state = if blocked_machine.contains(&clsid) {
+    for (_, acc) in handlers {
+        let is_blocked = |blocked: &BTreeSet<String>| blocked.iter().any(|b| b.eq_ignore_ascii_case(&acc.clsid));
+        let state = if is_blocked(&blocked_machine) {
             "off_machine"
-        } else if blocked_user.contains(&clsid) {
+        } else if is_blocked(&blocked_user) {
             "off_user"
         } else {
             "on"
         };
-        let source = match (acc.user, acc.machine) {
-            (true, true) => "Machine+User",
-            (true, false) => "User",
-            (false, true) => "Machine",
-            (false, false) => "Unknown",
-        };
-        let dll = clsid_dll(&hkcr, &clsid);
-        let app = friendly_location(dll.as_deref());
+        let (desc, module) = describe_registered_handler(&hkcr, &acc.clsid, &acc.labels, &approved);
         entries.push(Entry {
-            id: format!("h|{clsid}"),
+            id: format!("h|{}", acc.clsid),
             kind: "handler".into(),
-            name: clsid_display_name(&hkcr, &clsid, &acc.label, &approved),
-            label: Some(acc.label.clone()),
-            app,
+            name: desc.name,
+            label: acc.labels.first().cloned(),
+            app: friendly_location(module.path.as_deref()),
             scopes: acc.scopes.into_iter().collect(),
-            clsid: Some(clsid.clone()),
-            dll,
+            clsid: Some(acc.clsid.clone()),
+            dll: clsid_dll(&hkcr, &acc.clsid),
             command: None,
-            source: source.into(),
+            source: handler_source(acc.user, acc.machine).into(),
             state: state.into(),
-            note: None,
+            verdict: desc.verdict,
+            what: desc.what,
+            registry_name: desc.registry_name,
         });
     }
 
@@ -886,7 +1404,14 @@ fn is_machine_blocked(clsid: &str) -> bool {
 }
 
 fn toggle_handler(clsid: &str, enable: bool, backups_root: &Path) -> Result<ToggleResult, String> {
+    // Validate input — the Blocked list only works for a real CLSID, and the
+    // id arrives from the UI.
     let clsid = clsid.trim();
+    if !is_guid(clsid) {
+        let msg = "This entry has no valid extension ID, so it cannot be hidden from here.";
+        error!(target: "registry", "toggle handler {clsid:?}: {msg}");
+        return Err(msg.into());
+    }
     let machine_blocked = is_machine_blocked(clsid);
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);
     let blocked_key = match hkcu.open_subkey_with_flags(BLOCKED_USER_PATH, KEY_READ | KEY_SET_VALUE) {
@@ -931,7 +1456,7 @@ fn toggle_handler(clsid: &str, enable: bool, backups_root: &Path) -> Result<Togg
             .map_err(|e| format!("failed to unblock {clsid}: {e}"))?;
         info!(target: "registry", "restored handler {clsid} (removed from HKCU Blocked)");
         Ok(ToggleResult {
-            message: format!("Restored “{}” to the right-click menu. Restart Explorer to apply everywhere.", clsid),
+            message: "It’s back on the right-click menu. Restart Explorer to apply everywhere.".into(),
             backup_dir: dir.display().to_string(),
         })
     } else {
@@ -971,7 +1496,7 @@ fn toggle_handler(clsid: &str, enable: bool, backups_root: &Path) -> Result<Togg
             .map_err(|e| format!("failed to write block for {clsid}: {e}"))?;
         info!(target: "registry", "hid handler {clsid} (added to HKCU Blocked)");
         Ok(ToggleResult {
-            message: format!("Hidden “{}” from every right-click menu. Restart Explorer to apply everywhere.", clsid),
+            message: "It’s off every right-click menu. Restart Explorer to apply everywhere.".into(),
             backup_dir: dir.display().to_string(),
         })
     }
@@ -1056,7 +1581,7 @@ fn toggle_verb(scope: &str, verb: &str, enable: bool, backups_root: &Path) -> Re
             .map_err(|e| format!("failed to remove LegacyDisable from {overlay_path}: {e}"))?;
         info!(target: "registry", "restored menu item {overlay_path}");
         Ok(ToggleResult {
-            message: format!("Restored “{verb}” to the right-click menu. Restart Explorer to apply everywhere."),
+            message: "It’s back on the right-click menu. Restart Explorer to apply everywhere.".into(),
             backup_dir: dir.display().to_string(),
         })
     } else {
@@ -1098,7 +1623,7 @@ fn toggle_verb(scope: &str, verb: &str, enable: bool, backups_root: &Path) -> Re
             .map_err(|e| format!("cannot write LegacyDisable under {overlay_path}: {e}"))?;
         info!(target: "registry", "hid menu item {overlay_path}");
         Ok(ToggleResult {
-            message: format!("Hidden “{verb}” from the right-click menu. Restart Explorer to apply everywhere."),
+            message: "It’s off the right-click menu. Restart Explorer to apply everywhere.".into(),
             backup_dir: dir.display().to_string(),
         })
     }
@@ -1116,13 +1641,16 @@ pub struct PreviewItem {
     pub name: String,
     /// "handler" | "verb"
     pub kind: String,
-    /// True when currently hidden — dimmed in the preview, absent in Explorer.
+    /// True when the item is absent from the real menu — hidden by the user,
+    /// switched off by Windows, or internal plumbing. Dimmed in the preview.
     pub hidden: bool,
-    /// Toggle id compatible with toggle() — None when not hideable from here.
+    /// Toggle id compatible with toggle() — None when there is nothing to switch.
     pub entry_id: Option<String>,
     /// Which registry layer contributed it (tooltip).
     pub origin: String,
-    pub note: Option<String>,
+    /// One plain sentence on what the item does.
+    pub what: String,
+    pub verdict: Verdict,
 }
 
 #[derive(Serialize)]
@@ -1230,58 +1758,50 @@ pub fn preview_menu(target: &str) -> Result<MenuPreview, String> {
                 };
                 let raw_name = value_string(&vk, "MUIVerb").or_else(|| default_value(&vk));
                 let command = vk.open_subkey("command").ok().and_then(|c| default_value(&c));
-                let is_submenu = has_value(&vk, "SubCommands");
-                // Skip empty non-verbs: nothing would render in Explorer.
-                if raw_name.is_none() && command.is_none() && !is_submenu {
+                let facts = verb_facts(&hkcr, &vk, raw_name.as_deref(), command);
+                // Skip nameless plumbing and dead keys: nothing would ever render in Explorer.
+                if raw_name.is_none() && (facts.programmatic_only || facts.broken()) {
                     continue;
                 }
                 let resolved_indirect = raw_name.as_deref().and_then(resolve_indirect_string);
-                let name = match resolved_indirect {
+                let registry_name = match resolved_indirect {
                     Some(resolved) => strip_accelerator(&resolved),
                     None => friendly_display_name(raw_name.as_ref(), &verb),
                 };
+                let desc = describe_verb(&verb, &registry_name, &facts);
                 // Same visible text = one row in the real menu; keep first.
-                if !seen_verbs.insert(name.to_lowercase()) {
+                if !seen_verbs.insert(desc.name.to_lowercase()) {
                     continue;
                 }
 
-                let machine_key = open_read(
+                let machine_disabled = open_read(
                     HKEY_LOCAL_MACHINE,
                     &format!("{MACHINE_CLASSES}\\{key_path}\\shell\\{verb}"),
-                );
-                let overlay_key = open_read(
+                )
+                .map(|k| has_value(&k, "LegacyDisable") || has_value(&k, "Hidden"))
+                .unwrap_or(false);
+                let overlay_disabled = open_read(
                     HKEY_CURRENT_USER,
                     &format!("{USER_CLASSES}\\{key_path}\\shell\\{verb}"),
-                );
-                let machine_disabled = machine_key
-                    .as_ref()
-                    .map(|k| has_value(k, "LegacyDisable") || has_value(k, "Hidden"))
-                    .unwrap_or(false);
-                let overlay_disabled = overlay_key
-                    .as_ref()
-                    .map(|k| has_value(k, "LegacyDisable"))
-                    .unwrap_or(false);
-                let hidden = machine_disabled || overlay_disabled;
-
-                let mut note = if is_submenu {
-                    Some("Opens a submenu".to_string())
-                } else {
+                )
+                .map(|k| has_value(&k, "LegacyDisable"))
+                .unwrap_or(false);
+                // Internal verbs are listed so the user knows they exist, but
+                // they are not menu items — only one the user hid is switchable.
+                let user_hidden = overlay_disabled && !machine_disabled;
+                let entry_id = if desc.verdict == Verdict::Internal && !user_hidden {
                     None
+                } else {
+                    Some(format!("v|{key_path}|{verb}"))
                 };
-                if has_value(&vk, "Extended") {
-                    note = Some(match note {
-                        Some(n) => format!("{n}; only shows with Shift held"),
-                        None => "Only shows with Shift held".to_string(),
-                    });
-                }
-
                 items.push(PreviewItem {
-                    name,
+                    name: desc.name,
                     kind: "verb".into(),
-                    hidden,
-                    entry_id: Some(format!("v|{key_path}|{verb}")),
+                    hidden: machine_disabled || overlay_disabled || desc.verdict == Verdict::Internal,
+                    entry_id,
                     origin: origin.clone(),
-                    note,
+                    what: desc.what,
+                    verdict: desc.verdict,
                 });
             }
         }
@@ -1297,36 +1817,35 @@ pub fn preview_menu(target: &str) -> Result<MenuPreview, String> {
                 let Ok(sub) = key.open_subkey(&label) else {
                     continue;
                 };
-                let Some(clsid) = default_value(&sub) else {
+                let Some(clsid) = handler_clsid(&sub, &label) else {
+                    let desc =
+                        describe_handler(None, &Module::unknown(), None, std::slice::from_ref(&label), None);
                     items.push(PreviewItem {
-                        name: handler_display_name(None, &label, None),
+                        name: desc.name,
                         kind: "handler".into(),
-                        hidden: false,
+                        hidden: true,
                         entry_id: None,
                         origin: origin.clone(),
-                        note: Some("No CLSID — cannot be hidden from here".into()),
+                        what: desc.what,
+                        verdict: desc.verdict,
                     });
                     continue;
                 };
                 if !seen_clsids.insert(clsid.to_lowercase()) {
                     continue;
                 }
-                let hidden = blocked_user.contains(&clsid) || blocked_machine.contains(&clsid);
-                let dll = clsid_dll(&hkcr, &clsid);
+                let hidden = [&blocked_user, &blocked_machine]
+                    .iter()
+                    .any(|blocked| blocked.iter().any(|b| b.eq_ignore_ascii_case(&clsid)));
+                let (desc, _) = describe_registered_handler(&hkcr, &clsid, &[label], &approved);
                 items.push(PreviewItem {
-                    name: handler_display_name(
-                        hkcr.open_subkey(format!("CLSID\\{clsid}"))
-                            .ok()
-                            .and_then(|k| default_value(&k))
-                            .as_deref(),
-                        &label,
-                        approved.get(&clsid).map(|s| s.as_str()),
-                    ),
+                    name: desc.name,
                     kind: "handler".into(),
                     hidden,
                     entry_id: Some(format!("h|{clsid}")),
                     origin: origin.clone(),
-                    note: dll.as_deref().map(|d| format!("Library: {d}")),
+                    what: desc.what,
+                    verdict: desc.verdict,
                 });
             }
         }
@@ -1347,6 +1866,7 @@ mod tests {
             assert!(!item.name.is_empty());
             assert!(!item.name.contains('@'), "unresolved name: {}", item.name);
             assert!(!looks_like_junk(&item.name) || item.kind == "verb", "junk name leaked: {}", item.name);
+            assert!(!item.what.trim().is_empty(), "no description for {}", item.name);
         }
     }
 
@@ -1363,5 +1883,125 @@ mod tests {
         assert!(!looks_like_junk("7-Zip"));
         assert!(!looks_like_junk("Adobe Acrobat Context Menu"));
         assert_eq!(prettify_label("Adobe.Acrobat.ContextMenu"), "Adobe Acrobat Context Menu");
+    }
+
+    #[test]
+    fn clsid_can_live_in_the_key_name() {
+        // Default value is the CLSID.
+        let encryption = "{A470F8CF-A1E8-4f65-8335-227475AA5C46}";
+        assert_eq!(choose_clsid(Some(encryption), "EncryptionMenu").as_deref(), Some(encryption));
+        // Default value is only a description: the key name is the CLSID.
+        let taskbar_pin = "{90AA3A4E-1CBA-4233-B8BB-535773D48449}";
+        assert_eq!(choose_clsid(Some("Taskband Pin"), taskbar_pin).as_deref(), Some(taskbar_pin));
+        // No default value at all.
+        let previous_versions = "{596AB062-B4D2-4215-9F74-E9109B0A8153}";
+        assert_eq!(choose_clsid(None, previous_versions).as_deref(), Some(previous_versions));
+        // Neither slot holds a CLSID.
+        assert_eq!(choose_clsid(Some("Taskband Pin"), "Open With"), None);
+        assert_eq!(choose_clsid(None, "Open With"), None);
+    }
+
+    #[test]
+    fn guid_shape_is_checked() {
+        assert!(is_guid("{09799AFB-AD67-11d1-ABCD-00C04FC30936}"));
+        assert!(!is_guid("Taskband Pin"));
+        assert!(!is_guid("{90AA3A4E-1CBA-4233-B8BB-535773D4844}"));
+        assert!(!is_guid("{90AA3A4E-1CBA-4233-B8BB-535773D48449X}"));
+    }
+
+    #[test]
+    fn generic_names_are_not_shown_as_titles() {
+        for name in ["AccExt", "SimpleShlExt", "DesktopContext", "VCDImgContextMenu", "EPP", ""] {
+            assert!(!is_meaningful(name), "{name:?} should not pass as a title");
+        }
+        for name in ["7-Zip Shell Extension", "File Locksmith", "Previous Versions Property Page"] {
+            assert!(is_meaningful(name), "{name:?} is a real title");
+        }
+    }
+
+    #[test]
+    fn catalogue_lookups_ignore_case() {
+        assert_eq!(
+            catalog::handler("{A470F8CF-A1E8-4F65-8335-227475AA5C46}").map(|k| k.title),
+            Some("Encrypt / Decrypt")
+        );
+        assert!(catalog::handler("Taskband Pin").is_none());
+        assert_eq!(catalog::verb("3D Edit").map(|k| k.title), Some("Edit with Paint 3D"));
+        assert!(catalog::verb("open").is_none());
+    }
+
+    #[test]
+    fn percent_decoding_handles_spaces() {
+        assert_eq!(
+            percent_decode("C:/Program%20Files/File%20Converter/X.DLL"),
+            "C:/Program Files/File Converter/X.DLL"
+        );
+        assert_eq!(percent_decode("plain"), "plain");
+        assert_eq!(percent_decode("100%"), "100%");
+    }
+
+    /// Windows' own "Pin to taskbar" handler keeps a description, not a
+    /// CLSID, in its default value. It must come out identified, healthy and
+    /// recommended — not "unknown" and not "broken".
+    #[test]
+    fn taskbar_pin_handler_is_recognised() {
+        let entries = scan().expect("scan").entries;
+        let pin = entries
+            .iter()
+            .find(|e| e.clsid.as_deref() == Some("{90AA3A4E-1CBA-4233-B8BB-535773D48449}"))
+            .expect("Windows registers the taskbar-pin handler for all file types");
+        assert_eq!(pin.name, "Pin to taskbar");
+        assert_eq!(pin.verdict, Verdict::Keep);
+        assert_ne!(pin.state, "broken");
+        assert!(pin.dll.as_deref().is_some_and(|d| !d.is_empty()), "its module should resolve");
+    }
+
+    #[test]
+    fn every_entry_is_described() {
+        for e in scan().expect("scan").entries {
+            assert!(!e.what.trim().is_empty(), "{} has no description", e.id);
+            if e.state == "broken" {
+                assert_eq!(e.verdict, Verdict::Broken, "{} is broken but rated {:?}", e.id, e.verdict);
+            }
+        }
+    }
+
+    /// Diagnostic: `cargo test dump_ -- --ignored --nocapture` prints what the
+    /// UI shows for every entry. Read-only; needs a real registry. With
+    /// `CMM_DUMP_DIR` set it also writes the same data as JSON (scan.json,
+    /// preview-<target>.json) for mocking the UI outside the app.
+    #[test]
+    #[ignore]
+    fn dump_scan_and_preview() {
+        let scan = scan().expect("scan");
+        for e in &scan.entries {
+            eprintln!(
+                "{:7} {:11} {:9} | {:40} | app={:?} | label={:?} | reg={:?} | {}",
+                e.kind, e.state, format!("{:?}", e.verdict), e.name, e.app, e.label, e.registry_name, e.what
+            );
+        }
+        for target in [".png", "folder", "background"] {
+            let preview = preview_menu(target).expect("preview");
+            eprintln!("--- preview {target}");
+            for item in &preview.items {
+                eprintln!(
+                    "  {:3} {:6} {:9} | {:40} | {:?} | {}",
+                    if item.hidden { "HID" } else { "" },
+                    if item.entry_id.is_some() { "toggle" } else { "-" },
+                    format!("{:?}", item.verdict),
+                    item.name, item.origin, item.what
+                );
+            }
+            if let Ok(dir) = std::env::var("CMM_DUMP_DIR") {
+                let path = Path::new(&dir).join(format!("preview-{target}.json"));
+                fs::write(&path, serde_json::to_string(&preview).expect("serialize preview"))
+                    .unwrap_or_else(|e| panic!("cannot write {}: {e}", path.display()));
+            }
+        }
+        if let Ok(dir) = std::env::var("CMM_DUMP_DIR") {
+            let path = Path::new(&dir).join("scan.json");
+            fs::write(&path, serde_json::to_string(&scan).expect("serialize scan"))
+                .unwrap_or_else(|e| panic!("cannot write {}: {e}", path.display()));
+        }
     }
 }
