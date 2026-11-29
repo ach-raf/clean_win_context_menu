@@ -84,6 +84,19 @@
     return node;
   };
 
+  // Static, trusted icon markup (never registry data — those go through el()).
+  const ICONS = {
+    chevron: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" aria-hidden="true">' +
+      '<path d="m9 18 6-6-6-6" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/></svg>',
+    close: '<svg width="10" height="10" viewBox="0 0 20 20" fill="none" aria-hidden="true">' +
+      '<path d="M15 5 5 15M5 5l10 10" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>',
+  };
+  const icon = (cls, name) => {
+    const node = el('button', cls);
+    node.innerHTML = ICONS[name];
+    return node;
+  };
+
   // iOS-style switch. `on` = the item is currently on the menu.
   function makeSwitch(on, label) {
     const sw = el('button', 'switch');
@@ -189,7 +202,8 @@
       btn.addEventListener('click', opts.action.onClick);
       bar.append(btn);
     }
-    const dismiss = el('button', 'dismiss', '✕');
+    const dismiss = icon('dismiss', 'close');
+    dismiss.setAttribute('aria-label', 'Dismiss');
     dismiss.addEventListener('click', () => bar.classList.add('hidden'));
     bar.append(dismiss);
     bar.classList.remove('hidden');
@@ -315,7 +329,7 @@
       line.append(sw);
     }
 
-    const chev = el('button', 'chev' + (state.expanded.has(e.id) ? ' open' : ''), '▸');
+    const chev = icon('chev' + (state.expanded.has(e.id) ? ' open' : ''), 'chevron');
     chev.setAttribute('aria-label', 'Details');
     chev.addEventListener('click', (ev) => {
       ev.stopPropagation();

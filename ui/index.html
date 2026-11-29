@@ -4,13 +4,20 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Context Menus</title>
+  <link rel="preload" href="fonts/ibm-plex-sans-variable.woff2" as="font" type="font/woff2" crossorigin />
+  <link rel="preload" href="fonts/jetbrains-mono-variable.woff2" as="font" type="font/woff2" crossorigin />
   <link rel="stylesheet" href="styles.css" />
 </head>
 <body>
   <div class="app">
     <aside class="sidebar">
       <div class="brand">
-        <div class="logo" aria-hidden="true"><span></span><span></span><span class="short"></span></div>
+        <div class="logo" aria-hidden="true">
+          <svg width="16" height="16" viewBox="0 0 16 16" fill="none">
+            <path d="M3.5 4l4 4-4 4" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>
+            <path d="M8.5 4l4 4-4 4" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" opacity="0.4"/>
+          </svg>
+        </div>
         <div class="brand-text">
           <div class="app-name">Context Menus</div>
           <div class="app-sub" id="globalSub">Reading…</div>
@@ -33,7 +40,12 @@
         <div class="head-tools">
           <button id="previewBtn" class="toolbtn" title="See what your menu really looks like for a file type, folder or the desktop">Preview a real menu</button>
           <input id="search" type="search" placeholder="Search" autocomplete="off" spellcheck="false" aria-label="Search menu entries" />
-          <button id="refreshBtn" class="iconbtn" title="Re-read from the registry" aria-label="Refresh">⟳</button>
+          <button id="refreshBtn" class="iconbtn" title="Re-read from the registry" aria-label="Refresh">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+              <path d="M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>
+              <path d="M21 3v5h-5" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+          </button>
         </div>
       </header>
 
@@ -53,7 +65,11 @@
     <div class="modal" role="dialog" aria-labelledby="helpTitle">
       <div class="modal-head">
         <h2 id="helpTitle">How this works</h2>
-        <button id="helpClose" class="iconbtn" aria-label="Close help">✕</button>
+        <button id="helpClose" class="iconbtn" aria-label="Close help">
+          <svg width="12" height="12" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+            <path d="M15 5 5 15M5 5l10 10" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
+          </svg>
+        </button>
       </div>
       <div class="modal-body">
         <p>Everything listed in this app appears when you right-click files, folders or drives. Two kinds of things live there:</p>
@@ -77,7 +93,11 @@
           <h2 id="previewHeading">A real right-click menu</h2>
           <p class="muted small" id="previewTitle">…</p>
         </div>
-        <button id="previewClose" class="iconbtn" aria-label="Close preview">✕</button>
+        <button id="previewClose" class="iconbtn" aria-label="Close preview">
+          <svg width="12" height="12" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+            <path d="M15 5 5 15M5 5l10 10" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
+          </svg>
+        </button>
       </div>
       <div class="preview-presets" id="previewPresets"></div>
       <div class="menu-mock" id="previewList"></div>
