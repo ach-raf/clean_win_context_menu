@@ -741,6 +741,62 @@ body {
   margin: 0;
 }
 
+/* ---------- confirm dialog ---------- */
+
+.confirm-overlay { z-index: 60; }
+
+.confirm-modal { width: 430px; }
+
+.confirm-text { padding: 22px 22px 6px; }
+
+.confirm-text h2 {
+  margin: 0;
+  font-size: 17px;
+  font-weight: 700;
+}
+
+.confirm-text p {
+  margin: 10px 0 0;
+  font-size: 13.5px;
+  line-height: 1.55;
+  color: #ccd3dc;
+}
+
+.confirm-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 10px;
+  padding: 18px 22px 20px;
+}
+
+.btn {
+  font: inherit;
+  font-size: 13px;
+  font-weight: 600;
+  padding: 8px 16px;
+  border-radius: 9px;
+  border: 1px solid var(--hairline);
+  background: rgba(255, 255, 255, 0.07);
+  color: var(--text);
+  cursor: pointer;
+  transition: background 0.12s ease;
+}
+
+.btn:hover { background: rgba(255, 255, 255, 0.12); }
+
+.btn.primary {
+  border-color: rgba(52, 192, 124, 0.55);
+  background: var(--accent);
+  color: #08130d;
+}
+
+.btn.primary:hover { background: #3fd18a; }
+
+.btn:focus-visible {
+  outline: 2px solid var(--blue);
+  outline-offset: 2px;
+}
+
 /* ---------- loading ---------- */
 
 .loading {

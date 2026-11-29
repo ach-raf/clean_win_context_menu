@@ -383,13 +383,57 @@
     await refresh();
   }
 
+  // ---------- confirm dialog (replaces the native window.confirm box) ----------
+
+  /** Ask a yes/no question in an in-app dialog. Resolves true on confirm. */
+  function askConfirm({ title, body, okLabel }) {
+    return new Promise((resolve) => {
+      const overlay = $('confirmOverlay');
+      const previouslyFocused = document.activeElement;
+      $('confirmTitle').textContent = title;
+      $('confirmBody').textContent = body;
+      $('confirmOk').textContent = okLabel;
+
+      const close = (answer) => {
+        overlay.classList.add('hidden');
+        overlay.removeEventListener('click', onBackdrop);
+        overlay.removeEventListener('keydown', onKey);
+        $('confirmCancel').removeEventListener('click', cancel);
+        $('confirmOk').removeEventListener('click', confirm);
+        if (previouslyFocused && previouslyFocused.focus) previouslyFocused.focus();
+        resolve(answer);
+      };
+      const cancel = () => close(false);
+      const confirm = () => close(true);
+      const onBackdrop = (ev) => {
+        if (ev.target === overlay) close(false);
+      };
+      const onKey = (ev) => {
+        if (ev.key === 'Escape') {
+          ev.stopPropagation();
+          close(false);
+        }
+      };
+
+      $('confirmCancel').addEventListener('click', cancel);
+      $('confirmOk').addEventListener('click', confirm);
+      overlay.addEventListener('click', onBackdrop);
+      overlay.addEventListener('keydown', onKey);
+      overlay.classList.remove('hidden');
+      $('confirmOk').focus();
+    });
+  }
+
   async function restartExplorer() {
-    const ok = window.confirm(
-      'Restart Explorer now?\n\n' +
-      'The taskbar will blink and open File Explorer windows will close.\n' +
-      'This app stays open.',
-    );
+    const ok = await askConfirm({
+      title: 'Restart Explorer?',
+      body: 'File Explorer and the taskbar will close for a moment and come back. File Explorer windows ' +
+        'you have open will close, and any copy or move running in them stops. This app stays open; ' +
+        'other programs are not affected.',
+      okLabel: 'Restart Explorer',
+    });
     if (!ok) return;
+    showNote('Restarting Explorer…');
     try {
       const msg = await invoke('restart_explorer');
       showNote(msg);

@@ -90,6 +90,19 @@
     </div>
   </div>
 
+  <div id="confirmOverlay" class="overlay confirm-overlay hidden">
+    <div class="modal confirm-modal" role="alertdialog" aria-modal="true" aria-labelledby="confirmTitle" aria-describedby="confirmBody">
+      <div class="confirm-text">
+        <h2 id="confirmTitle">Restart Explorer?</h2>
+        <p id="confirmBody"></p>
+      </div>
+      <div class="confirm-actions">
+        <button id="confirmCancel" class="btn">Cancel</button>
+        <button id="confirmOk" class="btn primary">Restart Explorer</button>
+      </div>
+    </div>
+  </div>
+
   <div id="loading" class="loading"><div class="spinner"></div>Reading your registry…</div>
 
   <script src="app.js"></script>
