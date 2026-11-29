@@ -414,17 +414,51 @@
     { label: 'The desktop / background', target: 'background' },
   ];
 
-  async function loadPreview(target = state.preview.target) {
+  // Remember where the user is in a list, relative to one row, so a rebuild
+  // can put that row back under the same spot instead of jumping to the top.
+  function captureScrollAnchor(list, row) {
+    const top = list.getBoundingClientRect().top;
+    return {
+      scrollTop: list.scrollTop,
+      rowId: row ? row.dataset.entryId : null,
+      rowOffset: row ? row.getBoundingClientRect().top - top : 0,
+    };
+  }
+
+  /** Returns the restored row, or null when it could not be found. */
+  function restoreScrollAnchor(list, saved) {
+    const row = saved.rowId
+      ? [...list.children].find((c) => c.dataset.entryId === saved.rowId)
+      : null;
+    if (!row) {
+      list.scrollTop = saved.scrollTop;
+      return null;
+    }
+    list.scrollTop += row.getBoundingClientRect().top - list.getBoundingClientRect().top - saved.rowOffset;
+    return row;
+  }
+
+  async function loadPreview(target = state.preview.target, opts = {}) {
     state.preview.target = target;
     renderPresets();
     const list = $('previewList');
-    list.replaceChildren();
-    $('previewTitle').textContent = 'Reading the registry…';
+    // After a toggle the list is only re-read: keep what is on screen, and the
+    // user's place in it, until the fresh data arrives.
+    if (!opts.anchor) {
+      list.replaceChildren();
+      $('previewTitle').textContent = 'Reading the registry…';
+    }
     try {
       const result = await invoke('preview_menu', { target });
       state.preview.items = result.items || [];
       $('previewTitle').textContent = (result.title || '') + '.';
       renderPreviewItems();
+      if (opts.anchor) {
+        const row = restoreScrollAnchor(list, opts.anchor);
+        // The old switch was rebuilt — hand keyboard focus to its replacement.
+        const sw = row && row.querySelector('.switch');
+        if (sw) sw.focus({ preventScroll: true });
+      }
     } catch (err) {
       $('previewTitle').textContent = `Couldn't build the preview: ${err}`;
     }
@@ -478,11 +512,12 @@
         sw.addEventListener('click', async (ev) => {
           ev.stopPropagation();
           sw.disabled = true;
+          const anchor = captureScrollAnchor(list, row);
           // Hidden item + click = restore (on=true). Visible item + click = hide (on=false).
           const ok = await runToggle(item.entryId, item.name, item.hidden, sw);
           if (ok) {
             await refresh();
-            await loadPreview();
+            await loadPreview(undefined, { anchor });
           } else {
             sw.disabled = false;
           }
