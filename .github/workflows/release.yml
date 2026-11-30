@@ -1,0 +1,98 @@
+name: Release
+
+# Publish by pushing a version tag:  git tag v0.1.1 && git push origin v0.1.1
+# The tag must match the version in src-tauri/Cargo.toml and src-tauri/tauri.conf.json.
+on:
+  push:
+    tags: ["v[0-9]+.[0-9]+.[0-9]+*"]
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  release:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0   # git-cliff needs full history
+
+      - name: Check tag matches versions
+        shell: pwsh
+        run: |
+          $tag = "${{ github.ref_name }}".TrimStart('v') -replace '-.*$',''
+          $cargo = (Select-String -Path src-tauri/Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"').Matches[0].Groups[1].Value
+          $tauri = (Get-Content src-tauri/tauri.conf.json -Raw | ConvertFrom-Json).version
+          Write-Host "tag=$tag cargo=$cargo tauri=$tauri"
+          if ($tag -ne $cargo -or $tag -ne $tauri) { throw "Tag $tag does not match src-tauri/Cargo.toml ($cargo) / src-tauri/tauri.conf.json ($tauri)" }
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Tests
+        working-directory: src-tauri
+        run: cargo test
+
+      - name: Build installer
+        shell: pwsh
+        run: ./scripts/build-installer.ps1
+
+      - name: Checksums
+        shell: pwsh
+        run: |
+          cd src-tauri/target/release/bundle/nsis
+          Get-ChildItem *-setup.exe | ForEach-Object {
+            "$((Get-FileHash $_ -Algorithm SHA256).Hash.ToLower())  $($_.Name)" | Out-File "$($_.Name).sha256" -Encoding ascii
+          }
+
+      - name: Resolve notes range from existing releases
+        id: notesrange
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NEW_TAG: ${{ github.ref_name }}
+        run: |
+          args="--latest --strip header"
+          while read -r tag; do
+            [ -n "$tag" ] || continue
+            [ "$tag" = "$NEW_TAG" ] && continue
+            if git rev-parse -q --verify "refs/tags/${tag}^{commit}" >/dev/null; then
+              args="--strip header ${tag}..${NEW_TAG}"
+              echo "Notes span ${tag}..${NEW_TAG} (newest surviving release)"
+              break
+            fi
+          done < <(gh release list --limit 50 --exclude-drafts --json tagName --jq '.[].tagName' 2>/dev/null || true)
+          echo "args=${args}" >> "$GITHUB_OUTPUT"
+
+      - name: Release notes from commits
+        id: cliff
+        uses: orhun/git-cliff-action@v4
+        with:
+          config: cliff.toml
+          args: ${{ steps.notesrange.outputs.args }}
+        env:
+          OUTPUT: RELEASE_NOTES.md
+
+      - name: Publish GitHub release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          flags=()
+          case "${{ github.ref_name }}" in *-*) flags=(--prerelease);; esac
+          gh release create "${{ github.ref_name }}" \
+            --title "Context Menu Manager ${{ github.ref_name }}" \
+            --notes-file RELEASE_NOTES.md "${flags[@]}" \
+            src-tauri/target/release/bundle/nsis/*-setup.exe \
+            src-tauri/target/release/bundle/nsis/*.sha256

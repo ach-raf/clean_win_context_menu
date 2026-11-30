@@ -24,6 +24,19 @@
   },
   "bundle": {
     "active": true,
-    "icon": ["icons/icon.ico"]
+    "targets": ["nsis"],
+    "icon": ["icons/icon.ico"],
+    "publisher": "Context Menu Manager",
+    "shortDescription": "See, hide and restore Windows right-click menu entries without admin rights.",
+    "windows": {
+      "nsis": {
+        "installMode": "currentUser",
+        "installerIcon": "icons/icon.ico"
+      },
+      "webviewInstallMode": {
+        "type": "downloadBootstrapper",
+        "silent": true
+      }
+    }
   }
 }

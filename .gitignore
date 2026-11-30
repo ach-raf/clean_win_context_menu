@@ -6,6 +6,7 @@
 
 # Local scratch
 *.log
+.zcode/
 
 # Design mockups + backups (scratch, never shipped)
 design-mockups/
