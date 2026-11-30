@@ -1,6 +1,6 @@
 [package]
 name = "clean-context-menu"
-version = "0.1.0"
+version = "0.1.1"
 description = "See, hide and restore Windows right-click menu entries — reversibly, without admin rights."
 edition = "2021"
 rust-version = "1.77"
