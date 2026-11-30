@@ -20,12 +20,17 @@ impl FileLogger {
         std::fs::create_dir_all(dir)?;
         let path = dir.join("context-menu-manager.log");
         let file = OpenOptions::new().create(true).append(true).open(&path)?;
-        Ok(Self { file: Mutex::new(Some(file)), path })
+        Ok(Self {
+            file: Mutex::new(Some(file)),
+            path,
+        })
     }
 }
 
 fn utc_now_string() -> String {
-    let d = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+    let d = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
     let secs = d.as_secs();
     let ms = d.subsec_millis();
     let (days, rem) = ((secs / 86_400) as i64, secs % 86_400);
@@ -83,8 +88,7 @@ pub fn init(dir: &Path) -> Result<PathBuf, String> {
     let logger = FileLogger::new(dir)
         .map_err(|e| format!("cannot create log file in {}: {e}", dir.display()))?;
     let path = logger.path.clone();
-    log::set_boxed_logger(Box::new(logger))
-        .map_err(|e| format!("logger init failed: {e}"))?;
+    log::set_boxed_logger(Box::new(logger)).map_err(|e| format!("logger init failed: {e}"))?;
     log::set_max_level(LevelFilter::Info);
     Ok(path)
 }

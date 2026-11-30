@@ -30,7 +30,10 @@ fn main() {
             std::fs::create_dir_all(&backups)
                 .map_err(|e| format!("cannot create backup dir {}: {e}", backups.display()))?;
             let log_path = logging::init(&log_dir)?;
-            info!("Context Menu Manager starting; logging to {}", log_path.display());
+            info!(
+                "Context Menu Manager starting; logging to {}",
+                log_path.display()
+            );
             info!("backups will be written to {}", backups.display());
             app.manage(AppDirs { backups });
             Ok(())
