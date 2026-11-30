@@ -37,6 +37,7 @@
   const KIND = {
     handler: { short: 'App extension', detail: 'App extension — a program module (DLL) that loads into every right-click menu. This is the type that can slow menus down.' },
     verb: { short: 'Menu command', detail: 'Menu command — a plain shortcut that runs a program.' },
+    packaged: { short: 'Menu command', detail: 'Menu command from a Windows app package (Store app). Explorer draws it from the package itself, so hiding it blocks the package’s menu module — reversible, and the app itself keeps working.' },
   };
 
   // What the backend's verdict means for a normal user. `tag` is the full
