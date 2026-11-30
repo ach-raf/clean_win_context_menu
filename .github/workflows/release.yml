@@ -44,15 +44,15 @@ jobs:
         working-directory: src-tauri
         run: cargo test
 
-      - name: Build installer
+      - name: Build installer and portable zip
         shell: pwsh
         run: ./scripts/build-installer.ps1
 
       - name: Checksums
         shell: pwsh
         run: |
-          cd src-tauri/target/release/bundle/nsis
-          Get-ChildItem *-setup.exe | ForEach-Object {
+          cd src-tauri/target/release/bundle/dist
+          Get-ChildItem -File | Where-Object { $_.Name -like '*-setup.exe' -or $_.Name -like '*-portable.zip' } | ForEach-Object {
             "$((Get-FileHash $_ -Algorithm SHA256).Hash.ToLower())  $($_.Name)" | Out-File "$($_.Name).sha256" -Encoding ascii
           }
 
@@ -94,5 +94,6 @@ jobs:
           gh release create "${{ github.ref_name }}" \
             --title "Context Menu Manager ${{ github.ref_name }}" \
             --notes-file RELEASE_NOTES.md "${flags[@]}" \
-            src-tauri/target/release/bundle/nsis/*-setup.exe \
-            src-tauri/target/release/bundle/nsis/*.sha256
+            src-tauri/target/release/bundle/dist/*-setup.exe \
+            src-tauri/target/release/bundle/dist/*-portable.zip \
+            src-tauri/target/release/bundle/dist/*.sha256

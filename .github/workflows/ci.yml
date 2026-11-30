@@ -46,7 +46,7 @@ jobs:
         run: cargo test
 
   installer:
-    name: Build installer
+    name: Build installer & portable
     needs: [rust]
     runs-on: windows-latest
     timeout-minutes: 45
@@ -63,13 +63,15 @@ jobs:
         with:
           node-version: 22
 
-      - name: Build installer
+      - name: Build installer and portable zip
         shell: pwsh
         run: ./scripts/build-installer.ps1
 
       - uses: actions/upload-artifact@v4
         with:
-          name: context-menu-manager-installer-${{ github.sha }}
-          path: src-tauri/target/release/bundle/nsis/*-setup.exe
+          name: context-menu-manager-dist-${{ github.sha }}
+          path: |
+            src-tauri/target/release/bundle/dist/*-setup.exe
+            src-tauri/target/release/bundle/dist/*-portable.zip
           if-no-files-found: error
           retention-days: 14
