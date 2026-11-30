@@ -10,6 +10,12 @@
 //! * Classic (static) menu items are hidden by creating
 //!   `HKCU\Software\Classes\<scope>\shell\<verb>` with an empty `LegacyDisable`
 //!   value. HKCU\Classes is merged over HKCR, so the verb disappears.
+//! * Store (MSIX) packages can add menu items straight from their manifest
+//!   (`windows.fileExplorerContextMenus`). Windows projects a ghost classic
+//!   verb key for the menu, but Explorer draws the item from the package's
+//!   COM menu module — hide markers on the ghost key do nothing. These are
+//!   recognised during the scan (package manifests are read per user) and
+//!   hidden by blocking the module CLSID, exactly like DLL handlers.
 //!
 //! Safety: before ANY mutation, a 100% snapshot (every value, every subkey,
 //! recursively) of each key about to be touched is written to
@@ -24,7 +30,8 @@ use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::OnceLock;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use winreg::enums::*;
 use winreg::{RegKey, RegValue, HKEY};
 use windows_sys::Win32::Foundation::FreeLibrary;
@@ -49,6 +56,10 @@ const APPROVED_PATH: &str =
     r"SOFTWARE\Microsoft\Windows\CurrentVersion\Shell Extensions\Approved";
 const USER_CLASSES: &str = r"Software\Classes";
 const MACHINE_CLASSES: &str = r"SOFTWARE\Classes";
+/// Where Windows records the MSIX packages registered for the current user,
+/// each with its `PackageRootFolder` (install path) and `DisplayName`.
+const PACKAGES_PATH: &str =
+    r"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\Repository\Packages";
 
 struct ScopeDef {
     key: &'static str,
@@ -74,9 +85,11 @@ const SCOPES: &[ScopeDef] = &[
 #[serde(rename_all = "camelCase")]
 pub struct Entry {
     /// Stable id used by toggle(): "h|{clsid}" (handler), "v|<scope>|<verb>"
-    /// (menu item) or "x|<scope>|<label>" (broken handler without a CLSID).
+    /// (menu item), "p|<scope>|<verb>|{clsid}" (packaged menu module) or
+    /// "x|<scope>|<label>" (broken handler without a CLSID).
     pub id: String,
-    /// "handler" (shell-extension DLL) | "verb" (classic menu item)
+    /// "handler" (shell-extension DLL) | "verb" (classic menu item) |
+    /// "packaged" (menu module declared by a Store app package)
     pub kind: String,
     /// Human-readable display name (indirect strings like `@shell32.dll,-8506`
     /// are resolved to their real text, e.g. "Open in Terminal").
@@ -536,6 +549,212 @@ fn write_backup_files(
     write_undo_reg(dir, undo_sections)?;
     info!(target: "backup", "backup written to {} (action={action}, entry={entry_id}, {} top-level keys)", dir.display(), file.keys.len());
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Packaged (MSIX) menu modules
+// ---------------------------------------------------------------------------
+
+/// One context-menu verb a Store (MSIX) package declares in its manifest.
+#[derive(Clone, Debug)]
+struct PackagedVerb {
+    /// The COM class that implements the menu item, brace form ("{…}").
+    clsid: String,
+    /// Manifest `Verb Id` — the same name Windows projects as the ghost
+    /// classic verb key under `HKCR\<scope>\shell`.
+    verb_id: String,
+    /// Registry scope the manifest asks for ("Directory", "*", …).
+    scope_key: &'static str,
+    /// Package display name ("ChatGPT"), for fallback naming.
+    package: String,
+}
+
+/// Value of `name="…"` inside a single XML tag.
+fn xml_attr(tag: &str, name: &str) -> Option<String> {
+    let needle = format!(r#"{}=""#, name);
+    let start = tag.find(&needle)? + needle.len();
+    let end = tag[start..].find('"')? + start;
+    Some(tag[start..end].to_string())
+}
+
+/// CLSID in brace form, as the Blocked list and toggle ids spell it.
+fn braced_guid(guid: &str) -> String {
+    let trimmed = guid.trim();
+    if trimmed.starts_with('{') {
+        trimmed.to_string()
+    } else {
+        format!("{{{trimmed}}}")
+    }
+}
+
+/// Pull the `(item_type, verb_id, clsid)` triples out of an AppxManifest.xml:
+/// every `windows.fileExplorerContextMenus` extension, e.g.
+/// `<desktop5:ItemType Type="Directory"><desktop5:Verb Id="…" Clsid="…"/>`.
+fn parse_manifest_context_menu_verbs(xml: &str) -> Vec<(String, String, String)> {
+    const MARKER: &str = r#"Category="windows.fileExplorerContextMenus""#;
+    let mut out = Vec::new();
+    let mut search_from = 0;
+    while let Some(at) = xml[search_from..].find(MARKER) {
+        let start = search_from + at;
+        // The extension ends at its own closing tag; nothing relevant nests
+        // inside, and manifests put the next extension after it.
+        let end = xml[start..]
+            .find("</Extension>")
+            .map(|e| start + e)
+            .unwrap_or(xml.len());
+        let block = &xml[start..end];
+        let mut item_type: Option<String> = None;
+        let mut tag_from = 0;
+        while let Some(open) = block[tag_from..].find('<') {
+            let open = tag_from + open;
+            let Some(close_rel) = block[open..].find('>') else { break };
+            let close = open + close_rel;
+            let tag = &block[open + 1..close];
+            if tag.starts_with("desktop5:ItemType") || tag.starts_with("desktop4:ItemType") {
+                item_type = xml_attr(tag, "Type");
+            } else if tag.starts_with("desktop5:Verb") {
+                if let (Some(id), Some(clsid)) = (xml_attr(tag, "Id"), xml_attr(tag, "Clsid")) {
+                    out.push((item_type.clone().unwrap_or_default(), id, braced_guid(&clsid)));
+                }
+            }
+            tag_from = close + 1;
+        }
+        search_from = end + 1;
+        if search_from >= xml.len() {
+            break;
+        }
+    }
+    out
+}
+
+/// Registry scope a manifest `ItemType` asks for.
+fn scope_key_for_item_type(item_type: &str) -> Option<&'static str> {
+    match item_type {
+        "Directory" => Some("Directory"),
+        "Directory.Background" => Some("Directory\\Background"),
+        "Folder" => Some("Folder"),
+        "*" => Some("*"),
+        _ => None,
+    }
+}
+
+/// Read every installed package's manifest once per process and collect the
+/// context-menu verbs they declare. Windows records the per-user package list
+/// (with install paths) in the registry, and the manifest files themselves
+/// are readable without admin rights.
+fn packaged_menu_verbs() -> &'static [PackagedVerb] {
+    static CACHE: OnceLock<Vec<PackagedVerb>> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        let started = Instant::now();
+        let mut out: Vec<PackagedVerb> = Vec::new();
+        let mut seen: BTreeSet<(String, String, &str)> = BTreeSet::new();
+        let mut with_menus = 0usize;
+        let mut scanned = 0usize;
+        if let Some(packages) = open_read(HKEY_CURRENT_USER, PACKAGES_PATH) {
+            for item in packages.enum_keys() {
+                let Ok(full_name) = item else { continue };
+                let Ok(key) = packages.open_subkey(&full_name) else { continue };
+                let Some(root) = value_string(&key, "PackageRootFolder") else { continue };
+                let Ok(xml) = fs::read_to_string(format!("{root}\\AppxManifest.xml")) else {
+                    continue;
+                };
+                scanned += 1;
+                // Cheap reject before any parsing: nearly every package
+                // declares no context menus at all.
+                if !xml.contains("fileExplorerContextMenus") {
+                    continue;
+                }
+                with_menus += 1;
+                let mut display =
+                    value_string(&key, "DisplayName").unwrap_or_else(|| full_name.clone());
+                if display.starts_with("@{") {
+                    // Unresolved resource string — the package family name
+                    // ("Microsoft.WindowsTerminal") reads better than "@{…}".
+                    display = full_name.split('_').next().unwrap_or(&full_name).to_string();
+                }
+                for (item_type, verb_id, clsid) in parse_manifest_context_menu_verbs(&xml) {
+                    let Some(scope_key) = scope_key_for_item_type(&item_type) else {
+                        warn!(
+                            target: "registry",
+                            "packaged menus: {full_name} declares ItemType {item_type:?} for verb {verb_id:?} — not a known scope, skipping"
+                        );
+                        continue;
+                    };
+                    // Package updates leave older version registrations
+                    // behind; the same verb can be declared twice.
+                    if !seen.insert((clsid.to_lowercase(), verb_id.to_lowercase(), scope_key)) {
+                        continue;
+                    }
+                    out.push(PackagedVerb {
+                        clsid,
+                        verb_id,
+                        scope_key,
+                        package: display.clone(),
+                    });
+                }
+            }
+        }
+        info!(
+            target: "registry",
+            "packaged menus: {scanned} package manifest(s) read in {:?}, {with_menus} with menu modules, {} menu verb(s)",
+            started.elapsed(),
+            out.len()
+        );
+        out
+    })
+}
+
+/// The packaged menu module behind a ghost classic verb key, if any: the
+/// manifest must declare this verb, and the ghost must smell like a package
+/// projection (its command runs from WindowsApps, or it names no command) so
+/// ordinary verbs are never misclassified.
+fn packaged_owner<'a>(
+    packaged: &'a [PackagedVerb],
+    verb: &str,
+    command: Option<&str>,
+) -> Option<&'a PackagedVerb> {
+    let looks_packaged = match command {
+        None => true,
+        Some(c) => c.to_lowercase().contains("windowsapps"),
+    };
+    if !looks_packaged {
+        return None;
+    }
+    packaged.iter().find(|p| p.verb_id.eq_ignore_ascii_case(verb))
+}
+
+/// "on" / "off_user" / "off_machine" for a module CLSID against the Blocked
+/// lists — the only thing that decides visibility for packaged menus.
+fn blocked_state(
+    clsid: &str,
+    blocked_user: &BTreeSet<String>,
+    blocked_machine: &BTreeSet<String>,
+) -> &'static str {
+    if blocked_machine.iter().any(|b| b.eq_ignore_ascii_case(clsid)) {
+        "off_machine"
+    } else if blocked_user.iter().any(|b| b.eq_ignore_ascii_case(clsid)) {
+        "off_user"
+    } else {
+        "on"
+    }
+}
+
+/// Best-effort title for a packaged verb with no ghost key to read a display
+/// name from: "OpenProjectInCodex" → "Open Project In Codex".
+fn prettify_verb_id(verb: &str) -> String {
+    let chars: Vec<char> = verb.chars().collect();
+    let mut out = String::new();
+    for (i, &c) in chars.iter().enumerate() {
+        if c == '_' || c == '-' {
+            out.push(' ');
+            continue;
+        }
+        if i > 0 && c.is_uppercase() && chars[i - 1].is_lowercase() {
+            out.push(' ');
+        }
+        out.push(c);
+    }
+    out
 }
 
 // ---------------------------------------------------------------------------
@@ -1171,11 +1390,19 @@ pub fn scan() -> Result<ScanResult, String> {
     let blocked_machine: BTreeSet<String> = open_read(HKEY_LOCAL_MACHINE, BLOCKED_MACHINE_PATH)
         .map(|k| k.enum_values().flatten().map(|(n, _)| n).collect())
         .unwrap_or_default();
+    let packaged = packaged_menu_verbs();
 
     let mut warnings: Vec<String> = Vec::new();
     let mut entries: Vec<Entry> = Vec::new();
     let mut handlers: BTreeMap<String, HandlerAcc> = BTreeMap::new();
     let mut unresolved_names = 0usize;
+    // Ghost verb keys already represented as a packaged entry, by
+    // (clsid, verb id) — used to skip the manifest-only extras pass.
+    let mut packaged_emitted: BTreeSet<(String, String)> = BTreeSet::new();
+    // Commands of the classic verbs kept as plain verbs: a packaged module
+    // whose CLSID a classic command names (DelegateExecute) is the SAME menu
+    // row, not a second entry.
+    let mut classic_commands: Vec<String> = Vec::new();
 
     for scope in SCOPES {
         // --- shell-extension DLL handlers -------------------------------
@@ -1276,6 +1503,36 @@ pub fn scan() -> Result<ScanResult, String> {
                     .or_else(|| friendly_location(command.as_deref().and_then(program_from_command).as_deref()));
                 let desc = describe_verb(&verb, &registry_name, &facts);
 
+                // A package menu module wearing a classic verb key: Explorer
+                // renders the item from the package, so hide markers on this
+                // key do nothing — manage it via the Blocked list instead.
+                if let Some(pv) = packaged_owner(packaged, &verb, command.as_deref()) {
+                    debug!(
+                        target: "registry",
+                        "scan: {}\\shell\\{verb} is driven by package menu module {} — managing it via Blocked",
+                        scope.key, pv.clsid
+                    );
+                    packaged_emitted.insert((pv.clsid.to_lowercase(), pv.verb_id.to_lowercase()));
+                    let state = blocked_state(&pv.clsid, &blocked_user, &blocked_machine);
+                    entries.push(Entry {
+                        id: format!("p|{}|{}|{}", scope.key, verb, pv.clsid),
+                        kind: "packaged".into(),
+                        name: desc.name,
+                        label: None,
+                        app: app.or_else(|| Some(pv.package.clone())),
+                        scopes: vec![scope.label.to_string()],
+                        clsid: Some(pv.clsid.clone()),
+                        dll: None,
+                        command,
+                        source: if state == "off_machine" { "Machine" } else { "User" }.into(),
+                        state: state.into(),
+                        verdict: desc.verdict,
+                        what: desc.what,
+                        registry_name: desc.registry_name,
+                    });
+                    continue;
+                }
+
                 let machine_key = open_read(
                     HKEY_LOCAL_MACHINE,
                     &format!("{MACHINE_CLASSES}\\{}\\shell\\{}", scope.key, verb),
@@ -1303,6 +1560,9 @@ pub fn scan() -> Result<ScanResult, String> {
                     "on"
                 };
                 let source = if machine_key.is_some() { "Machine" } else { "User" };
+                if let Some(c) = &command {
+                    classic_commands.push(c.clone());
+                }
                 entries.push(Entry {
                     id: format!("v|{}|{}", scope.key, verb),
                     kind: "verb".into(),
@@ -1352,6 +1612,47 @@ pub fn scan() -> Result<ScanResult, String> {
         });
     }
 
+    // Package verbs with no ghost key in any scanned scope: still real menu
+    // items (Explorer draws them from the package), just without a classic
+    // key to read a display name from.
+    for pv in packaged {
+        if packaged_emitted.contains(&(pv.clsid.to_lowercase(), pv.verb_id.to_lowercase())) {
+            continue;
+        }
+        // A classic verb that names this module's CLSID (DelegateExecute) is
+        // the same single menu row — keep the classic entry, skip this one.
+        let clsid_lc = pv.clsid.to_lowercase();
+        if classic_commands.iter().any(|c| c.to_lowercase().contains(&clsid_lc)) {
+            continue;
+        }
+        let Some(def) = SCOPES.iter().find(|d| d.key == pv.scope_key) else {
+            continue;
+        };
+        let state = blocked_state(&pv.clsid, &blocked_user, &blocked_machine);
+        let known = catalog::verb(&pv.verb_id);
+        entries.push(Entry {
+            id: format!("p|{}|{}|{}", def.key, pv.verb_id, pv.clsid),
+            kind: "packaged".into(),
+            name: known.map(|k| k.title.to_string()).unwrap_or_else(|| prettify_verb_id(&pv.verb_id)),
+            label: None,
+            app: Some(pv.package.clone()),
+            scopes: vec![def.label.to_string()],
+            clsid: Some(pv.clsid.clone()),
+            dll: None,
+            command: None,
+            source: if state == "off_machine" { "Machine" } else { "User" }.into(),
+            state: state.into(),
+            verdict: known.map(|k| k.verdict).unwrap_or(Verdict::App),
+            what: known
+                .map(|k| k.what.to_string())
+                .unwrap_or_else(|| format!(
+                    "Menu command declared by the {} app package (Store app). Windows draws it from the package itself.",
+                    pv.package
+                )),
+            registry_name: Some(pv.verb_id.clone()),
+        });
+    }
+
     entries.sort_by(|a, b| {
         scope_rank(a)
             .cmp(&scope_rank(b))
@@ -1380,6 +1681,7 @@ pub fn scan() -> Result<ScanResult, String> {
 /// Hide or restore one entry. `id` shapes:
 /// * `h|{clsid}` — shell-extension handler
 /// * `v|<scope>|<verb>` — classic menu item
+/// * `p|<scope>|<verb>|{clsid}` — packaged (MSIX) menu module
 pub fn toggle(id: &str, enable: bool, backups_root: &Path) -> Result<ToggleResult, String> {
     let mut parts = id.splitn(3, '|');
     let kind = parts.next().unwrap_or("");
@@ -1392,6 +1694,14 @@ pub fn toggle(id: &str, enable: bool, backups_root: &Path) -> Result<ToggleResul
             let scope = parts.next().ok_or("malformed menu-item id")?;
             let verb = parts.next().ok_or("malformed menu-item id")?;
             toggle_verb(scope, verb, enable, backups_root)
+        }
+        "p" => {
+            let scope = parts.next().ok_or("malformed packaged-menu id")?;
+            let rest = parts.next().ok_or("malformed packaged-menu id")?;
+            let (verb, clsid) = rest
+                .rsplit_once('|')
+                .ok_or("malformed packaged-menu id")?;
+            toggle_packaged(scope, verb, clsid, enable, backups_root)
         }
         _ => Err("This entry has no CLSID and cannot be hidden safely.".into()),
     }
@@ -1629,6 +1939,74 @@ fn toggle_verb(scope: &str, verb: &str, enable: bool, backups_root: &Path) -> Re
     }
 }
 
+/// Hide/restore a packaged (MSIX) menu module. The working switch is the same
+/// Blocked-CLSID list used for DLL handlers (`toggle_handler` — a single
+/// mutation path): Explorer ignores `LegacyDisable` on package menus, so any
+/// such marker a previous hide left on the ghost verb key is inert junk that
+/// gets removed here too, fully backed up.
+fn toggle_packaged(
+    scope: &str,
+    verb: &str,
+    clsid: &str,
+    enable: bool,
+    backups_root: &Path,
+) -> Result<ToggleResult, String> {
+    validate_classes_key(scope)?;
+    if !is_guid(clsid) {
+        let msg = "This entry has no valid extension ID, so it cannot be hidden from here.";
+        error!(target: "registry", "toggle packaged {scope}\\shell\\{verb} ({clsid}): {msg}");
+        return Err(msg.into());
+    }
+    if verb.is_empty() || verb.len() > 200 || verb.contains('\\') || verb.contains('\0') || verb.starts_with('.') {
+        return Err("invalid menu-item name".into());
+    }
+    let cleaned = strip_ghost_legacy_disable(scope, verb, backups_root)?;
+    let mut result = toggle_handler(clsid, enable, backups_root)?;
+    if cleaned.is_some() {
+        result
+            .message
+            .push_str(" Also removed a leftover hide marker that package menus ignore.");
+    }
+    Ok(result)
+}
+
+/// Remove the inert `LegacyDisable` marker from a package's ghost verb key,
+/// snapshot first. Returns the backup dir when a marker was removed, None
+/// when there was nothing to clean.
+fn strip_ghost_legacy_disable(
+    scope: &str,
+    verb: &str,
+    backups_root: &Path,
+) -> Result<Option<PathBuf>, String> {
+    let overlay_path = format!("{USER_CLASSES}\\{scope}\\shell\\{verb}");
+    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+    let Ok(key) = hkcu.open_subkey_with_flags(&overlay_path, KEY_READ | KEY_SET_VALUE) else {
+        return Ok(None);
+    };
+    if !has_value(&key, "LegacyDisable") {
+        return Ok(None);
+    }
+    let dir = new_backup_dir(backups_root, "clean-package-menuitem")?;
+    let snap = snapshot_tree(HKEY_CURRENT_USER, &overlay_path);
+    let original = key.get_raw_value("LegacyDisable").ok();
+    let undo_line = original
+        .as_ref()
+        .map(|v| reg_restore_line(&describe_value("LegacyDisable", v)))
+        .unwrap_or_else(|| "\"LegacyDisable\"=\"\"".to_string());
+    write_backup_files(
+        &dir,
+        "clean-package-menuitem",
+        &format!("p|{scope}|{verb}"),
+        vec![snap],
+        "Import undo.reg into regedit to put the marker back (Windows ignores it for package menus anyway).",
+        &[(hkcu_reg_path(&overlay_path), vec![undo_line])],
+    )?;
+    key.delete_value("LegacyDisable")
+        .map_err(|e| format!("failed to remove LegacyDisable from {overlay_path}: {e}"))?;
+    info!(target: "registry", "removed inert LegacyDisable from package ghost key {overlay_path}");
+    Ok(Some(dir))
+}
+
 // ---------------------------------------------------------------------------
 // "What does a real menu look like?" — compose an actual right-click menu
 // for a file type / folder / the desktop, straight from the registry.
@@ -1703,6 +2081,12 @@ pub fn preview_menu(target: &str) -> Result<MenuPreview, String> {
     let approved = load_approved();
     let blocked_user = load_blocked(HKEY_CURRENT_USER, BLOCKED_USER_PATH);
     let blocked_machine = load_blocked(HKEY_LOCAL_MACHINE, BLOCKED_MACHINE_PATH);
+    let packaged = packaged_menu_verbs();
+    // Ghost verb keys already shown as packaged rows, by (clsid, verb id).
+    let mut packaged_emitted: BTreeSet<(String, String)> = BTreeSet::new();
+    // Commands of the classic verbs shown as plain rows (see scan(): a
+    // packaged module a classic command names is the same one menu row).
+    let mut classic_commands: Vec<String> = Vec::new();
 
     let mut base_keys: Vec<(String, String)> = Vec::new();
     let title = match target {
@@ -1758,7 +2142,7 @@ pub fn preview_menu(target: &str) -> Result<MenuPreview, String> {
                 };
                 let raw_name = value_string(&vk, "MUIVerb").or_else(|| default_value(&vk));
                 let command = vk.open_subkey("command").ok().and_then(|c| default_value(&c));
-                let facts = verb_facts(&hkcr, &vk, raw_name.as_deref(), command);
+                let facts = verb_facts(&hkcr, &vk, raw_name.as_deref(), command.clone());
                 // Skip nameless plumbing and dead keys: nothing would ever render in Explorer.
                 if raw_name.is_none() && (facts.programmatic_only || facts.broken()) {
                     continue;
@@ -1769,6 +2153,27 @@ pub fn preview_menu(target: &str) -> Result<MenuPreview, String> {
                     None => friendly_display_name(raw_name.as_ref(), &verb),
                 };
                 let desc = describe_verb(&verb, &registry_name, &facts);
+
+                // A package menu module wearing a classic verb key: shown
+                // from the package, hidden only by blocking its module
+                // CLSID — hide markers on the key do nothing.
+                if let Some(pv) = packaged_owner(packaged, &verb, command.as_deref()) {
+                    seen_verbs.insert(desc.name.to_lowercase());
+                    seen_clsids.insert(pv.clsid.to_lowercase());
+                    packaged_emitted.insert((pv.clsid.to_lowercase(), pv.verb_id.to_lowercase()));
+                    let state = blocked_state(&pv.clsid, &blocked_user, &blocked_machine);
+                    items.push(PreviewItem {
+                        name: desc.name,
+                        kind: "packaged".into(),
+                        hidden: state != "on",
+                        entry_id: Some(format!("p|{key_path}|{verb}|{}", pv.clsid)),
+                        origin: origin.clone(),
+                        what: desc.what,
+                        verdict: desc.verdict,
+                    });
+                    continue;
+                }
+
                 // Same visible text = one row in the real menu; keep first.
                 if !seen_verbs.insert(desc.name.to_lowercase()) {
                     continue;
@@ -1794,6 +2199,9 @@ pub fn preview_menu(target: &str) -> Result<MenuPreview, String> {
                 } else {
                     Some(format!("v|{key_path}|{verb}"))
                 };
+                if let Some(c) = &command {
+                    classic_commands.push(c.clone());
+                }
                 items.push(PreviewItem {
                     name: desc.name,
                     kind: "verb".into(),
@@ -1849,6 +2257,40 @@ pub fn preview_menu(target: &str) -> Result<MenuPreview, String> {
                 });
             }
         }
+    }
+
+    // Package verbs with no ghost key under this menu's scopes: still real
+    // menu items, shown from the package's own declaration.
+    for pv in packaged {
+        if packaged_emitted.contains(&(pv.clsid.to_lowercase(), pv.verb_id.to_lowercase())) {
+            continue;
+        }
+        // A classic verb that names this module's CLSID (DelegateExecute) is
+        // the same single menu row — keep the classic row, skip this one.
+        let clsid_lc = pv.clsid.to_lowercase();
+        if classic_commands.iter().any(|c| c.to_lowercase().contains(&clsid_lc)) {
+            continue;
+        }
+        let Some((key_path, origin_label)) = base_keys.iter().find(|(k, _)| k == &pv.scope_key)
+        else {
+            continue;
+        };
+        let state = blocked_state(&pv.clsid, &blocked_user, &blocked_machine);
+        let known = catalog::verb(&pv.verb_id);
+        items.push(PreviewItem {
+            name: known.map(|k| k.title.to_string()).unwrap_or_else(|| prettify_verb_id(&pv.verb_id)),
+            kind: "packaged".into(),
+            hidden: state != "on",
+            entry_id: Some(format!("p|{key_path}|{}|{}", pv.verb_id, pv.clsid)),
+            origin: origin_label.clone(),
+            what: known
+                .map(|k| k.what.to_string())
+                .unwrap_or_else(|| format!(
+                    "Menu command declared by the {} app package (Store app). Windows draws it from the package itself.",
+                    pv.package
+                )),
+            verdict: known.map(|k| k.verdict).unwrap_or(Verdict::App),
+        });
     }
 
     Ok(MenuPreview { title, items })
@@ -1964,6 +2406,96 @@ mod tests {
                 assert_eq!(e.verdict, Verdict::Broken, "{} is broken but rated {:?}", e.id, e.verdict);
             }
         }
+    }
+
+    const CODEX_MANIFEST_SNIPPET: &str = r#"
+        <com:SurrogateServer DisplayName="ChatGPT">
+          <com:Class Id="d28d30e7-17f3-41d9-93f0-9bae6dc4884b" Path="app/resources/native/windows-account.node" ThreadingModel="STA" />
+        </com:SurrogateServer>
+        <desktop4:Extension Category="windows.fileExplorerContextMenus">
+          <desktop4:FileExplorerContextMenus>
+            <desktop5:ItemType Type="Directory">
+              <desktop5:Verb Id="OpenProjectInCodex" Clsid="d28d30e7-17f3-41d9-93f0-9bae6dc4884b" />
+            </desktop5:ItemType>
+          </desktop4:FileExplorerContextMenus>
+        </desktop4:Extension>
+        <uap:Extension Category="windows.protocol">
+          <uap:Protocol Name="codex" />
+        </uap:Extension>"#;
+
+    #[test]
+    fn manifest_parse_extracts_packaged_verbs() {
+        let verbs = parse_manifest_context_menu_verbs(CODEX_MANIFEST_SNIPPET);
+        assert_eq!(verbs.len(), 1, "exactly one packaged verb: {verbs:?}");
+        assert_eq!(verbs[0].0, "Directory");
+        assert_eq!(verbs[0].1, "OpenProjectInCodex");
+        assert_eq!(verbs[0].2, "{d28d30e7-17f3-41d9-93f0-9bae6dc4884b}");
+        // Menus declared elsewhere (protocol handlers etc.) stay out.
+        assert!(parse_manifest_context_menu_verbs("<uap:Extension Category=\"windows.protocol\" />").is_empty());
+    }
+
+    #[test]
+    fn only_package_shaped_ghosts_pair_with_manifests() {
+        let packaged = [PackagedVerb {
+            clsid: "{d28d30e7-17f3-41d9-93f0-9bae6dc4884b}".into(),
+            verb_id: "OpenProjectInCodex".into(),
+            scope_key: "Directory",
+            package: "ChatGPT".into(),
+        }];
+        // A command that runs from WindowsApps = package projection.
+        assert!(packaged_owner(
+            &packaged,
+            "OpenProjectInCodex",
+            Some(r#""C:\Program Files\WindowsApps\OpenAI.Codex_26.707.12708.0_x64__2p2nqsd0c76g0\app\ChatGPT.exe" --open-project "%1""#)
+        )
+        .is_some());
+        // No command at all (submenu shells) still pairs.
+        assert!(packaged_owner(&packaged, "OpenProjectInCodex", None).is_some());
+        // The same verb name from a normal install location is a classic verb.
+        assert!(packaged_owner(&packaged, "OpenProjectInCodex", Some(r#""C:\Program Files\SomeApp\app.exe" /x"#)).is_none());
+        // Unrelated verbs never pair, even from WindowsApps.
+        assert!(packaged_owner(&packaged, "SomeOtherVerb", Some(r#""C:\Program Files\WindowsApps\X\x.exe""#)).is_none());
+    }
+
+    /// On a machine with the ChatGPT (Codex) package installed: the ghost
+    /// verb must be reported as a packaged module whose state comes from the
+    /// Blocked list — never as a plain verb (whose hide marker Explorer
+    /// ignores) — and the folder preview must show the same entry.
+    #[test]
+    fn packaged_chatgpt_entry_is_not_a_plain_verb() {
+        let packaged = packaged_menu_verbs();
+        let Some(pv) = packaged.iter().find(|p| p.verb_id == "OpenProjectInCodex") else {
+            return; // not installed on this machine — nothing to check
+        };
+        let entries = scan().expect("scan").entries;
+        assert!(
+            entries.iter().all(|e| e.id != "v|Directory|OpenProjectInCodex"),
+            "ghost verb leaked into the scan as a plain verb"
+        );
+        let entry = entries
+            .iter()
+            .find(|e| e.kind == "packaged" && e.clsid.as_deref() == Some(pv.clsid.as_str()))
+            .expect("packaged ChatGPT entry in the scan");
+        assert_eq!(entry.name, "Open project in ChatGPT");
+        assert_eq!(entry.scopes, vec!["Folders on disk"]);
+        assert_eq!(entry.state, "on", "nothing blocked it yet, so Explorer shows it");
+
+        let preview = preview_menu("folder").expect("folder preview");
+        let expected_id = format!("p|Directory|OpenProjectInCodex|{}", pv.clsid);
+        let row = preview
+            .items
+            .iter()
+            .find(|i| i.kind == "packaged" && i.name == "Open project in ChatGPT")
+            .expect("packaged row in the folder preview");
+        assert_eq!(row.entry_id.as_deref(), Some(expected_id.as_str()));
+        assert!(!row.hidden, "the real menu shows it, so the preview must too");
+    }
+
+    #[test]
+    fn packaged_verb_ids_prettify_readably() {
+        assert_eq!(prettify_verb_id("OpenProjectInCodex"), "Open Project In Codex");
+        assert_eq!(prettify_verb_id("snake_case_verb"), "snake case verb");
+        assert_eq!(prettify_verb_id("open"), "open");
     }
 
     /// Diagnostic: `cargo test dump_ -- --ignored --nocapture` prints what the

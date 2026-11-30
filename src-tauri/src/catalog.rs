@@ -284,6 +284,17 @@ const VERBS: &[(&str, Known)] = &[
         "removeproperties",
         Known { title: "Remove properties", what: "Used by Windows to strip personal details from a file; not a menu item.", verdict: Verdict::Internal },
     ),
+    // --- Store-package menu modules (windows.fileExplorerContextMenus) ---
+    // Windows draws these straight from the app package; hiding them blocks
+    // the package's menu CLSID, not the app itself.
+    (
+        "openterminalhere",
+        Known { title: "Open in Terminal", what: "Opens Windows Terminal in this folder — the Store app's own menu command.", verdict: App },
+    ),
+    (
+        "openprojectincodex",
+        Known { title: "Open project in ChatGPT", what: "Opens the current folder as a project in the ChatGPT (Codex) app.", verdict: App },
+    ),
 ];
 
 /// Catalogue entry for the shell extension with this CLSID, if known.
