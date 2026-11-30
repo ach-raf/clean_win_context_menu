@@ -75,21 +75,32 @@ fn toggle_entry(
     Ok(result)
 }
 
+/// Sync commands run inline on the main thread (the event loop), so anything
+/// slow there freezes the whole window. This one waits on taskkill + sleeps,
+/// so its blocking body is moved to a dedicated blocking thread.
 #[tauri::command]
-fn restart_explorer() -> Result<String, String> {
-    info!("restart_explorer: killing explorer.exe");
-    let status = Command::new("taskkill")
-        .args(["/F", "/IM", "explorer.exe"])
-        .status()
-        .map_err(|e| format!("failed to run taskkill: {e}"))?;
-    info!("restart_explorer: taskkill exit status: {status}");
-    std::thread::sleep(Duration::from_millis(800));
-    Command::new("cmd")
-        .args(["/C", "start", "", "explorer.exe"])
-        .spawn()
-        .map_err(|e| format!("failed to relaunch explorer: {e}"))?;
-    info!("restart_explorer: explorer relaunch issued");
-    Ok("Explorer restarted — right-click menus now reflect your changes.".into())
+async fn restart_explorer() -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        info!("restart_explorer: killing explorer.exe");
+        let status = Command::new("taskkill")
+            .args(["/F", "/IM", "explorer.exe"])
+            .status()
+            .map_err(|e| format!("failed to run taskkill: {e}"))?;
+        info!("restart_explorer: taskkill exit status: {status}");
+        std::thread::sleep(Duration::from_millis(800));
+        Command::new("cmd")
+            .args(["/C", "start", "", "explorer.exe"])
+            .spawn()
+            .map_err(|e| format!("failed to relaunch explorer: {e}"))?;
+        info!("restart_explorer: explorer relaunch issued");
+        Ok("Explorer restarted — right-click menus now reflect your changes.".into())
+    })
+    .await
+    .map_err(|e| {
+        let msg = format!("restart worker failed: {e}");
+        log::error!("{msg}");
+        msg
+    })?
 }
 
 #[tauri::command]
